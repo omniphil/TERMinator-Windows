@@ -1,0 +1,39 @@
+# Build artifacts
+bin/
+obj/
+native/build/
+
+# Compiled binaries
+*.exe
+*.dll
+*.pdb
+*.exp
+*.lib
+
+# Build docs and scripts
+install_buildtools.bat
+install_and_build.bat
+build_native.bat
+
+# Temporary files
+*.tmp.*
+*_wpftmp.csproj
+
+# Large binary packages
+*.zip
+
+# Claude Code local settings
+.claude/
+
+# IDE and editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+
+# NuGet
+*.nupkg
+
+# Junk
+null

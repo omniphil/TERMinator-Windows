@@ -1,0 +1,199 @@
+<UserControl x:Class="TERMinator.Windows.Views.HomeView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="clr-namespace:TERMinator.Windows.ViewModels"
+             xmlns:controls="clr-namespace:TERMinator.Windows.Controls"
+             Background="{StaticResource BackgroundDarkBrush}">
+
+    <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVis" />
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Scrollable content for smaller windows -->
+        <ScrollViewer VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+            <StackPanel HorizontalAlignment="Center"
+                        Width="600"
+                        Margin="20,20,20,20">
+
+                <!-- Header Logo -->
+                <Image Source="/Assets/header_logo.png"
+                       Stretch="Uniform"
+                       MaxHeight="80"
+                       RenderOptions.BitmapScalingMode="NearestNeighbor"
+                       Margin="0,0,0,8" />
+
+                <!-- Scrolling Marquee -->
+                <Border Background="Transparent"
+                        BorderThickness="0"
+                        Padding="0,4"
+                        ClipToBounds="True"
+                        Margin="0,0,0,16">
+                    <Canvas x:Name="MarqueeCanvas" Height="18" ClipToBounds="True">
+                        <TextBlock x:Name="MarqueeText"
+                                   FontFamily="Consolas"
+                                   FontSize="12"
+                                   Foreground="#FF66EE66"
+                                   Canvas.Top="1"
+                                   Text="&gt;&gt;&gt; You're looking at a fresh zero day drop from JSONBourne &lt;&lt;&lt; TERMinator, a fresh new BBS terminal app for people who live their life 64K at a time. Greetings to all the crews still pushing pixels in 16 colors, all the SysOps who never sleep, and anyone still rocking a 1084S monitor like it's 1989. Special thx to aNACHRONiST (aNSt) for providing his excellent skillz and for making textmode look like pixel CG! If this thing breaks, you get to keep both pieces. Send fixes, not complaints. &gt;&gt;&gt; end of line &lt;&lt;&lt;">
+                            <TextBlock.RenderTransform>
+                                <TranslateTransform x:Name="MarqueeJitter" />
+                            </TextBlock.RenderTransform>
+                        </TextBlock>
+                    </Canvas>
+                </Border>
+
+                <!-- Splash Art with Glitch / Static / Scanline Overlays -->
+                <Grid x:Name="SplashContainer" ClipToBounds="True" Margin="0,0,0,16">
+                    <Image x:Name="SplashImage"
+                           Source="/Assets/splash_screen.png"
+                           Stretch="Uniform"
+                           MaxHeight="450"
+                           RenderOptions.BitmapScalingMode="NearestNeighbor" />
+
+                    <!-- TV static burst (same stretch/size as splash — stays inside image) -->
+                    <Image x:Name="StaticBurstImage"
+                           IsHitTestVisible="False"
+                           Stretch="Uniform"
+                           MaxHeight="450"
+                           RenderOptions.BitmapScalingMode="NearestNeighbor" />
+
+                    <!-- CRT scanline sweep (same stretch/size as splash — stays inside image) -->
+                    <Image x:Name="ScanlineImage"
+                           IsHitTestVisible="False"
+                           Stretch="Uniform"
+                           MaxHeight="450"
+                           RenderOptions.BitmapScalingMode="NearestNeighbor" />
+
+                    <!-- Glitch displacement strips (on top) -->
+                    <Canvas x:Name="GlitchCanvas"
+                            IsHitTestVisible="False" />
+                </Grid>
+
+                <!-- History Ticker -->
+                <controls:HistoryTicker Margin="0,0,0,20" />
+
+                <!-- Quick Connect -->
+                <StackPanel HorizontalAlignment="Center" Margin="0,0,0,20">
+                    <TextBlock Text="QUICK CONNECT"
+                               Foreground="{StaticResource AccentAmberBrush}"
+                               FontSize="11" FontWeight="Bold"
+                               HorizontalAlignment="Center"
+                               Margin="0,0,0,8" />
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                        <!-- Slot 1 -->
+                        <StackPanel>
+                            <Button Command="{Binding PickQuickConnect1Command}"
+                                    Style="{StaticResource QuickConnectTileButton}">
+                                <Grid Width="172" Height="150">
+                                    <!-- Filled state: snapshot + name -->
+                                    <StackPanel Visibility="{Binding HasQuickConnect1, Converter={StaticResource BoolToVis}}">
+                                        <Image Width="172" Height="130"
+                                               Source="{Binding QuickConnect1Image}"
+                                               Stretch="UniformToFill"
+                                               RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                                        <TextBlock Text="{Binding QuickConnect1Label}"
+                                                   Foreground="{StaticResource AccentGreenBrush}"
+                                                   FontSize="11" TextAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Margin="0,4,0,0" />
+                                    </StackPanel>
+                                    <!-- Empty state: placeholder text -->
+                                    <StackPanel VerticalAlignment="Center"
+                                                Visibility="{Binding HasNoQuickConnect1, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="Quick Connect 1"
+                                                   Foreground="{StaticResource AccentAmberBrush}"
+                                                   FontSize="13" FontWeight="SemiBold"
+                                                   TextAlignment="Center" />
+                                        <TextBlock Text="Click to choose"
+                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                   FontSize="11"
+                                                   TextAlignment="Center"
+                                                   Margin="0,6,0,0" />
+                                    </StackPanel>
+                                </Grid>
+                            </Button>
+                            <Button Content="CONNECT"
+                                    Command="{Binding ConnectQuick1Command}"
+                                    Style="{StaticResource AmberButton}"
+                                    FontWeight="Bold"
+                                    HorizontalAlignment="Stretch"
+                                    Margin="0,6,0,0" />
+                        </StackPanel>
+
+                        <!-- Slot 2 -->
+                        <StackPanel Margin="12,0,0,0">
+                            <Button Command="{Binding PickQuickConnect2Command}"
+                                    Style="{StaticResource QuickConnectTileButton}">
+                                <Grid Width="172" Height="150">
+                                    <!-- Filled state: snapshot + name -->
+                                    <StackPanel Visibility="{Binding HasQuickConnect2, Converter={StaticResource BoolToVis}}">
+                                        <Image Width="172" Height="130"
+                                               Source="{Binding QuickConnect2Image}"
+                                               Stretch="UniformToFill"
+                                               RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                                        <TextBlock Text="{Binding QuickConnect2Label}"
+                                                   Foreground="{StaticResource AccentGreenBrush}"
+                                                   FontSize="11" TextAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Margin="0,4,0,0" />
+                                    </StackPanel>
+                                    <!-- Empty state: placeholder text -->
+                                    <StackPanel VerticalAlignment="Center"
+                                                Visibility="{Binding HasNoQuickConnect2, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="Quick Connect 2"
+                                                   Foreground="{StaticResource AccentAmberBrush}"
+                                                   FontSize="13" FontWeight="SemiBold"
+                                                   TextAlignment="Center" />
+                                        <TextBlock Text="Click to choose"
+                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                   FontSize="11"
+                                                   TextAlignment="Center"
+                                                   Margin="0,6,0,0" />
+                                    </StackPanel>
+                                </Grid>
+                            </Button>
+                            <Button Content="CONNECT"
+                                    Command="{Binding ConnectQuick2Command}"
+                                    Style="{StaticResource AmberButton}"
+                                    FontWeight="Bold"
+                                    HorizontalAlignment="Stretch"
+                                    Margin="0,6,0,0" />
+                        </StackPanel>
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- Separator -->
+                <Separator Margin="0,0,0,20" />
+
+                <!-- Action Buttons -->
+                <StackPanel Orientation="Horizontal"
+                            HorizontalAlignment="Center"
+                            Margin="0,0,0,16">
+
+                    <Button Content="PHONEBOOK"
+                            Command="{Binding OpenPhonebookCommand}"
+                            Style="{StaticResource AmberButton}"
+                            FontWeight="Bold"
+                            Width="184" />
+
+                    <Button Content="SETTINGS"
+                            Command="{Binding OpenSettingsCommand}"
+                            Style="{StaticResource AmberButton}"
+                            FontWeight="Bold"
+                            Width="184"
+                            Margin="12,0,0,0" />
+
+                </StackPanel>
+
+
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

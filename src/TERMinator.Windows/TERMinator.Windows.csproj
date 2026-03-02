@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+
+    <AssemblyName>TERMinator</AssemblyName>
+    <RootNamespace>TERMinator.Windows</RootNamespace>
+    <Platforms>x64</Platforms>
+    <Platform>x64</Platform>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.2.2" />
+    <PackageReference Include="LibVLCSharp.WPF" Version="3.8.5" />
+    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+    <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.*" />
+    <PackageReference Include="WpfAnimatedGif" Version="2.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\header_logo.png" />
+    <Resource Include="Assets\splash_screen.png" />
+    <Resource Include="Assets\snapshots\*.png" />
+    <Resource Include="app.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Copy native DLLs to output -->
+    <None Include="..\..\native\build\Release\syncterm-native.dll" CopyToOutputDirectory="PreserveNewest" Link="syncterm-native.dll" Condition="Exists('..\..\native\build\Release\syncterm-native.dll')" />
+    <None Include="..\..\native\build\Debug\syncterm-native.dll" CopyToOutputDirectory="PreserveNewest" Link="syncterm-native.dll" Condition="!Exists('..\..\native\build\Release\syncterm-native.dll') And Exists('..\..\native\build\Debug\syncterm-native.dll')" />
+    <!-- Cryptlib DLL (SSH/TLS support) -->
+    <None Include="..\..\native\cl64.dll" CopyToOutputDirectory="PreserveNewest" Link="cl64.dll" Condition="Exists('..\..\native\cl64.dll')" />
+    <None Include="..\..\TERMinator\3rdp\src\cl\cl64.dll" CopyToOutputDirectory="PreserveNewest" Link="cl64.dll" Condition="!Exists('..\..\native\cl64.dll') And Exists('..\..\TERMinator\3rdp\src\cl\cl64.dll')" />
+  </ItemGroup>
+
+</Project>

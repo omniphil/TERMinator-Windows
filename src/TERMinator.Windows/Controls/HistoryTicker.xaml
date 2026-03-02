@@ -1,0 +1,35 @@
+<UserControl x:Class="TERMinator.Windows.Controls.HistoryTicker"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Cursor="Hand"
+             ClipToBounds="True"
+             Height="48">
+
+    <Grid ClipToBounds="True">
+        <TextBlock x:Name="CurrentText"
+                   FontFamily="Consolas"
+                   FontSize="11"
+                   Foreground="#FF55DD55"
+                   TextAlignment="Center"
+                   TextWrapping="Wrap"
+                   VerticalAlignment="Center"
+                   Padding="16,4">
+            <TextBlock.RenderTransform>
+                <TranslateTransform x:Name="CurrentTransform" />
+            </TextBlock.RenderTransform>
+        </TextBlock>
+        <TextBlock x:Name="NextText"
+                   FontFamily="Consolas"
+                   FontSize="11"
+                   Foreground="#FF55DD55"
+                   TextAlignment="Center"
+                   TextWrapping="Wrap"
+                   VerticalAlignment="Center"
+                   Padding="16,4"
+                   Opacity="0">
+            <TextBlock.RenderTransform>
+                <TranslateTransform x:Name="NextTransform" />
+            </TextBlock.RenderTransform>
+        </TextBlock>
+    </Grid>
+</UserControl>
