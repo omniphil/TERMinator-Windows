@@ -110,19 +110,21 @@ public partial class HistoryTicker : UserControl
     public HistoryTicker()
     {
         InitializeComponent();
-        Loaded += OnLoaded;
+        // No Loaded handler: the home screen starts the ticker (Resume) only while it's actually on screen, and
+        // pauses it under the screensaver or while the window is minimized. Unloaded is kept as a safety stop.
         Unloaded += OnUnloaded;
-    }
-
-    private void OnLoaded(object sender, RoutedEventArgs e)
-    {
-        StartScrolling();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         StopScrolling();
     }
+
+    /// <summary>Starts cycling facts (from a fresh shuffle). No-op if it's already running.</summary>
+    public void Resume() => StartScrolling();
+
+    /// <summary>Stops the 8s flip timer. The current fact stays put.</summary>
+    public void Pause() => StopScrolling();
 
     private void ShuffleIndices()
     {
@@ -138,7 +140,7 @@ public partial class HistoryTicker : UserControl
 
     private void StartScrolling()
     {
-        if (Facts.Length == 0) return;
+        if (Facts.Length == 0 || _timer != null) return;
 
         ShuffleIndices();
         _currentPosition = 0;
@@ -217,14 +219,16 @@ public partial class HistoryTicker : UserControl
         NextTransform.BeginAnimation(System.Windows.Media.TranslateTransform.YProperty, nextSlide);
     }
 
+    /// <summary>Raised when the ticker is clicked. The home screen answers it by opening the full list.</summary>
+    public event EventHandler? FactsRequested;
+
+    /// <summary>Every entry the ticker cycles through, in their original order.</summary>
+    public static IReadOnlyList<string> AllFacts => Facts;
+
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
-        if (!_isAnimating && _timer != null)
-        {
-            _timer.Stop();
-            ScrollToNext();
-            _timer.Start();
-        }
+        FactsRequested?.Invoke(this, EventArgs.Empty);
+        e.Handled = true;
     }
 }

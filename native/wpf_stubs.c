@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdbool.h>
+#include <stdarg.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -24,9 +25,73 @@
 #include "wpf_ciolib.h"
 #include "bbslist.h"
 #include "cterm.h"
+#include "apc_bridge.h"
 
 #define LOGI(fmt, ...) do { char _buf[512]; snprintf(_buf, sizeof(_buf), "SyncTERM-Stubs: " fmt "\n", ##__VA_ARGS__); OutputDebugStringA(_buf); } while(0)
 #define LOGW(fmt, ...) do { char _buf[512]; snprintf(_buf, sizeof(_buf), "SyncTERM-Stubs WARN: " fmt "\n", ##__VA_ARGS__); OutputDebugStringA(_buf); } while(0)
+#define LOGE(fmt, ...) do { char _buf[512]; snprintf(_buf, sizeof(_buf), "SyncTERM-Stubs ERROR: " fmt "\n", ##__VA_ARGS__); OutputDebugStringA(_buf); } while(0)
+
+/* ------------------------------------------------------------------ */
+/* SSH Debug Log — ring buffer visible to C# via syncterm_bridge.c    */
+/* ------------------------------------------------------------------ */
+#define SSH_DEBUG_LOG_SIZE 16384
+static char     g_ssh_debug_log[SSH_DEBUG_LOG_SIZE];
+static int      g_ssh_debug_log_len = 0;
+static CRITICAL_SECTION g_ssh_debug_lock;
+static int      g_ssh_debug_lock_init = 0;
+
+static void ssh_debug_ensure_lock(void) {
+    if (!g_ssh_debug_lock_init) {
+        InitializeCriticalSection(&g_ssh_debug_lock);
+        g_ssh_debug_lock_init = 1;
+    }
+}
+
+/* Append a formatted message to the SSH debug log (thread-safe). */
+void ssh_debug_log(const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+
+    /* Also send to OutputDebugString */
+    OutputDebugStringA(buf);
+
+    ssh_debug_ensure_lock();
+    EnterCriticalSection(&g_ssh_debug_lock);
+    int avail = SSH_DEBUG_LOG_SIZE - 1 - g_ssh_debug_log_len;
+    if (n > avail) n = avail;
+    if (n > 0) {
+        memcpy(g_ssh_debug_log + g_ssh_debug_log_len, buf, n);
+        g_ssh_debug_log_len += n;
+        g_ssh_debug_log[g_ssh_debug_log_len] = '\0';
+    }
+    LeaveCriticalSection(&g_ssh_debug_lock);
+}
+
+/* Retrieve the accumulated SSH debug log into caller buffer. Returns bytes written. */
+int ssh_debug_get_log(char *buf, int buflen) {
+    if (!buf || buflen <= 0) return 0;
+    ssh_debug_ensure_lock();
+    EnterCriticalSection(&g_ssh_debug_lock);
+    int copy = g_ssh_debug_log_len;
+    if (copy >= buflen) copy = buflen - 1;
+    if (copy > 0) memcpy(buf, g_ssh_debug_log, copy);
+    buf[copy] = '\0';
+    LeaveCriticalSection(&g_ssh_debug_lock);
+    return copy;
+}
+
+/* Clear the SSH debug log. */
+void ssh_debug_clear_log(void) {
+    ssh_debug_ensure_lock();
+    EnterCriticalSection(&g_ssh_debug_lock);
+    g_ssh_debug_log_len = 0;
+    g_ssh_debug_log[0] = '\0';
+    LeaveCriticalSection(&g_ssh_debug_lock);
+}
 
 // Forward declaration for the audio command handler in syncterm_bridge.c
 extern void wpf_audio_command(const char *cmd, size_t len);
@@ -38,7 +103,7 @@ void android_audio_command(const char *cmd, size_t len) {
 }
 
 // WPF app files directory path (set from C# via P/Invoke)
-static char g_wpf_files_dir[512] = {0};
+char g_wpf_files_dir[512] = {0};
 
 // Set the WPF files directory (called from C#)
 void wpf_set_files_dir(const char *path) {
@@ -86,15 +151,62 @@ uifc_api_t uifc = {
     .scrn_width = 80
 };
 
-// uifc message functions
+// uifc message functions — also captures to SSH debug log for diagnostics
 void uifcmsg(const char *str, const char *help) {
     if (str) {
         LOGW("uifcmsg: %s", str);
+        ssh_debug_log("[uifcmsg] %s\n", str);
+    }
+    if (help && help[0]) {
+        ssh_debug_log("[uifcmsg detail] %s\n", help);
     }
 }
 
+// g_bbs_config is defined in syncterm_bridge.c
+extern struct bbslist g_bbs_config;
+
+/* Track password retry attempts to prevent infinite loop */
+static int g_password_retry_count = 0;
+#define MAX_PASSWORD_RETRIES 2
+
 int uifcinput(const char *mode, int maxlen, char *str, int opts, const char *help) {
-    return -1;  // Cancel
+    // Handle SSH credential prompts by providing values from g_bbs_config
+    // (the native SSH code calls uifcinput when it needs credentials,
+    //  but since we're in bridge mode there's no UI to show)
+    if (mode && str && maxlen > 0) {
+        if (strcmp(mode, "UserID") == 0 && g_bbs_config.user[0] != '\0') {
+            strncpy(str, g_bbs_config.user, maxlen);
+            str[maxlen - 1] = '\0';
+            LOGI("uifcinput: provided UserID from config: %s", str);
+            ssh_debug_log("[auth] Username provided: %s\n", str);
+            return (int)strlen(str);
+        }
+        if (strcmp(mode, "Password") == 0) {
+            if (g_password_retry_count >= MAX_PASSWORD_RETRIES) {
+                LOGW("uifcinput: max password retries (%d) reached — aborting", MAX_PASSWORD_RETRIES);
+                ssh_debug_log("[auth] ERROR: Max password retries (%d) reached, aborting\n", MAX_PASSWORD_RETRIES);
+                g_password_retry_count = 0;
+                return -1;
+            }
+            if (g_bbs_config.password[0] != '\0') {
+                strncpy(str, g_bbs_config.password, maxlen);
+                str[maxlen - 1] = '\0';
+                g_password_retry_count++;
+                LOGI("uifcinput: provided Password (attempt %d, len=%zu)", g_password_retry_count, strlen(str));
+                ssh_debug_log("[auth] Password provided (attempt %d, length=%zu)\n", g_password_retry_count, strlen(str));
+                return (int)strlen(str);
+            }
+            ssh_debug_log("[auth] No password available for prompt\n");
+        }
+    }
+    LOGW("uifcinput: no value for mode='%s' — returning cancel", mode ? mode : "(null)");
+    ssh_debug_log("[auth] uifcinput cancelled for mode='%s'\n", mode ? mode : "(null)");
+    return -1;  // Cancel for anything we can't handle
+}
+
+/* Reset password retry counter — called before new connection attempts */
+void ssh_debug_reset_retry_count(void) {
+    g_password_retry_count = 0;
 }
 
 // uifc initialization
@@ -115,19 +227,41 @@ void load_font_files(void) {
     LOGI("load_font_files called (stubbed)");
 }
 
-// Settings functions
+// Settings — must be large enough to match the real syncterm_settings struct
+// (ssh.c accesses settings.list_path which is at a deep offset)
+// Using a padded buffer to avoid memory corruption without pulling in syncterm.h
 struct syncterm_settings {
-    int confirm_close;
-    int startup_mode;
-    int output_types;
-    // Add more as needed
+    void *webgets;           /* named_string_t **webgets */
+    int   confirm_close;
+    int   startup_mode;
+    int   output_mode;
+    int   backlines;
+    int   prompt_save;
+    char  _modem_pad[1088];  /* struct modem_settings mdm (approx) */
+    char  TERM[512];         /* char TERM[INI_MAX_VALUE_LEN+1] */
+    char  list_path[260];    /* char list_path[MAX_PATH+1] */
+    char  stored_list_path[260];
+    double scaling_factor;
+    int   xfer_failure_keypress_timeout;
+    int   xfer_success_keypress_timeout;
+    int   custom_cols;
+    int   custom_rows;
+    int   custom_fontheight;
+    int   custom_aw;
+    int   custom_ah;
+    int   window_width;
+    int   window_height;
+    int   left_just;
+    int   blocky;
+    int   extern_scale;
+    unsigned int audio_output_modes;
+    int   invert_wheel;
+    int   webgetUserList;
+    int   keyDerivationIterations;
+    int   defaultCursor;
 };
 
-struct syncterm_settings settings = {
-    .confirm_close = 0,
-    .startup_mode = 0,
-    .output_types = 0
-};
+struct syncterm_settings settings = {0};
 
 // Terminal dimensions (defined in syncterm_bridge.c)
 extern int g_term_width;
@@ -194,18 +328,31 @@ void ciolib_freepixels(struct ciolib_pixels *pixels) {
     // No-op
 }
 
-// Custom cursor - not supported on WPF
+// Custom cursor — matches bitmap_getcustomcursor/bitmap_setcustomcursor from bitmap_con.c
+// Uses wpf_state fields exposed via wpf_ciolib accessors.
+extern int wpf_ciolib_get_cursor_start(void);
+extern int wpf_ciolib_get_cursor_end(void);
+extern int wpf_ciolib_get_cursor_blinks(void);
+extern int wpf_ciolib_is_cursor_visible(void);
+
+// Defined in wpf_ciolib.c — direct access to wpf_state for setcustomcursor
+extern void wpf_ciolib_set_custom_cursor(int s, int e, int r, int b, int v);
+
+extern int wpf_ciolib_get_char_pixel_height(void);
+
 void ciolib_getcustomcursor(int *startline, int *endline, int *range, int *blink, int *visible) {
-    if (startline) *startline = 0;
-    if (endline) *endline = 0;
-    if (range) *range = 0;
-    if (blink) *blink = 1;
-    if (visible) *visible = 1;
+    if (startline) *startline = wpf_ciolib_get_cursor_start();
+    if (endline) *endline = wpf_ciolib_get_cursor_end();
+    if (range) {
+        int h = wpf_ciolib_get_char_pixel_height();
+        *range = h > 0 ? h : 16;
+    }
+    if (blink) *blink = wpf_ciolib_get_cursor_blinks();
+    if (visible) *visible = wpf_ciolib_is_cursor_visible();
 }
 
 void ciolib_setcustomcursor(int startline, int endline, int range, int blink, int visible) {
-    (void)startline; (void)endline; (void)range; (void)blink; (void)visible;
-    // Not supported
+    wpf_ciolib_set_custom_cursor(startline, endline, range, blink, visible);
 }
 
 // RGB color mapping — must match bitmap_map_rgb() in bitmap_con.c.
@@ -245,10 +392,21 @@ void xpbeep(void) {
 // Emulation mode
 // =============================================================================
 
+/* Mirrors bbslist.c's get_emulation(): the screen mode decides the emulation. */
 cterm_emulation_t get_emulation(struct bbslist *bbs) {
-    // Return ANSI-BBS emulation by default for Windows/WPF
-    (void)bbs;  // Suppress unused warning
-    return CTERM_EMULATION_ANSI_BBS;
+    if (!bbs)
+        return CTERM_EMULATION_ANSI_BBS;
+    switch (bbs->screen_mode) {
+        case SCREEN_MODE_C64:
+        case SCREEN_MODE_C128_40:
+        case SCREEN_MODE_C128_80:
+            return CTERM_EMULATION_PETASCII;
+        case SCREEN_MODE_ATARI:
+        case SCREEN_MODE_ATARI_XEP80:
+            return CTERM_EMULATION_ATASCII;
+        default:
+            return CTERM_EMULATION_ANSI_BBS;
+    }
 }
 
 const char* get_emulation_str(struct bbslist *bbs) {
@@ -259,7 +417,8 @@ const char* get_emulation_str(struct bbslist *bbs) {
     // Return string based on emulation type
     switch (get_emulation(bbs)) {
         case CTERM_EMULATION_ANSI_BBS:
-            return "syncterm";
+            // Diag (apc_bridge.c)
+            return wpf_term_mode() == TERM_MODE_ANSI ? "ansi" : wpf_term_mode() == TERM_MODE_DUMB ? "dumb" : "syncterm";
         case CTERM_EMULATION_PETASCII:
             return "PETSCII";
         case CTERM_EMULATION_ATASCII:

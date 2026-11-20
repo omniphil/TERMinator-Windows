@@ -22,7 +22,7 @@ build_native.bat
 # Large binary packages
 *.zip
 
-# Claude Code local settings
+# IDE / tool metadata
 .claude/
 
 # IDE and editor files
@@ -37,3 +37,27 @@ build_native.bat
 
 # Junk
 null
+
+# Installer output (built artifacts, not source)
+dist/
+installer/redist/
+
+# Private / local-only (never publish)
+rollback/
+*.log
+*.o
+*.bak
+__pycache__/
+*.pyc
+_build*.bat
+_claude*
+RELEASE.md
+tools/release_manifest.py
+PORT_TO_MAC_LINUX.md
+PORT_SYNCDOOM_TO_MAC_LINUX.md
+TAP_PLUS_UNDERLAY_PLAN.md
+RAINWIRE_WINDOWS_BUILD.md
+
+# Vendor downloads + built TRACE binaries (large; fetch/build locally)
+trace/third_party/
+trace/bin-*/

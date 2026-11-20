@@ -26,6 +26,7 @@ public partial class TerminalViewModel : ObservableObject
     public SavedConnection? CurrentConnection => _currentConnection;
 
     public event Action? DisconnectedEvent;
+    private int _redrawQueued; // 1 while a redraw is queued on the dispatcher
     public event Action? ScreenUpdatedEvent;
     public event Action<string>? TapPlusCommandReceived;
 
@@ -66,19 +67,35 @@ public partial class TerminalViewModel : ObservableObject
 
         _connectionManager.ScreenUpdated += () =>
         {
-            Application.Current?.Dispatcher.Invoke(() =>
+            // Coalesced and non-blocking: at most one redraw is queued and the poll loop never waits on it
+            // (a door pacing frames on our replies would otherwise run at the UI's redraw speed). Input
+            // priority lets keystrokes through between frames.
+            if (Interlocked.Exchange(ref _redrawQueued, 1) != 0)
+                return;
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null)
             {
+                Interlocked.Exchange(ref _redrawQueued, 0);
+                return;
+            }
+            dispatcher.InvokeAsync(() =>
+            {
+                // Cleared first, so a change landing during this redraw queues the next one
+                Interlocked.Exchange(ref _redrawQueued, 0);
+                _connectionManager.FetchScreen();
+
                 // Flush session log if enabled
                 if (_sessionLogger.IsEnabled)
                     _sessionLogger.Flush();
 
                 ScreenUpdatedEvent?.Invoke();
-            });
+            }, System.Windows.Threading.DispatcherPriority.Input);
         };
 
         _connectionManager.BellReceived += () =>
         {
-            if (_settingsService.Settings.PlayBellSound)
+            // Silent while the boss key screen is up
+            if (_settingsService.Settings.PlayBellSound && !App.BossKeyActive)
             {
                 Application.Current?.Dispatcher.Invoke(() =>
                 {
@@ -106,6 +123,9 @@ public partial class TerminalViewModel : ObservableObject
         }
 
         // Apply download directory setting
+        // Modem speed emulation (0 = full speed), set before connecting so the first byte is already metered
+        NativeBridge.syncterm_set_emulated_bps(_settingsService.Settings.EmulatedBaud);
+
         var downloadDir = _settingsService.Settings.DownloadDirectory;
         if (!string.IsNullOrEmpty(downloadDir))
             NativeBridge.syncterm_set_download_dir(downloadDir);
@@ -131,6 +151,7 @@ public partial class TerminalViewModel : ObservableObject
     public string? ResolveMediaFile(string displayName) => _audioService.ResolveFile(displayName);
     public double MediaVolume => _audioService.Volume;
     public AudioAnalyzer AudioAnalyzer => _audioService.AudioAnalyzer;
+    public void StopAllAudio() => _audioService.StopAll();
     public bool IsTapPlusEnabled => _settingsService.Settings.SoundtrackEnabled;
 
     /// <summary>

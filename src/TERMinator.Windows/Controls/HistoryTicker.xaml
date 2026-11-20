@@ -2,34 +2,58 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              Cursor="Hand"
+             ToolTip="Click to see the full list"
              ClipToBounds="True"
              Height="48">
 
-    <Grid ClipToBounds="True">
-        <TextBlock x:Name="CurrentText"
-                   FontFamily="Consolas"
-                   FontSize="11"
-                   Foreground="#FF55DD55"
-                   TextAlignment="Center"
-                   TextWrapping="Wrap"
-                   VerticalAlignment="Center"
-                   Padding="16,4">
-            <TextBlock.RenderTransform>
-                <TranslateTransform x:Name="CurrentTransform" />
-            </TextBlock.RenderTransform>
-        </TextBlock>
-        <TextBlock x:Name="NextText"
-                   FontFamily="Consolas"
-                   FontSize="11"
-                   Foreground="#FF55DD55"
-                   TextAlignment="Center"
-                   TextWrapping="Wrap"
-                   VerticalAlignment="Center"
-                   Padding="16,4"
-                   Opacity="0">
-            <TextBlock.RenderTransform>
-                <TranslateTransform x:Name="NextTransform" />
-            </TextBlock.RenderTransform>
-        </TextBlock>
-    </Grid>
+    <UserControl.Resources>
+        <Style x:Key="TickerText" TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="Consolas" />
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="Foreground" Value="#FF55DD55" />
+            <Setter Property="TextAlignment" Value="Center" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="Padding" Value="16,4" />
+            <Style.Triggers>
+                <!-- Brighter text while hovered, so the ticker reads as clickable -->
+                <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="True">
+                    <Setter Property="Foreground" Value="#FF9CFF9C" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+
+    <!-- Hover frame: the same amber cue as the other clickable tiles. The transparent background also makes the gaps
+         between lines clickable, not just the glyphs. -->
+    <Border CornerRadius="6" BorderThickness="1">
+        <Border.Style>
+            <Style TargetType="Border">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Style.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True">
+                        <Setter Property="Background" Value="#14FFAA00" />
+                        <Setter Property="BorderBrush" Value="#99FFAA00" />
+                    </Trigger>
+                </Style.Triggers>
+            </Style>
+        </Border.Style>
+
+        <Grid ClipToBounds="True">
+            <TextBlock x:Name="CurrentText"
+                       Style="{StaticResource TickerText}">
+                <TextBlock.RenderTransform>
+                    <TranslateTransform x:Name="CurrentTransform" />
+                </TextBlock.RenderTransform>
+            </TextBlock>
+            <TextBlock x:Name="NextText"
+                       Style="{StaticResource TickerText}"
+                       Opacity="0">
+                <TextBlock.RenderTransform>
+                    <TranslateTransform x:Name="NextTransform" />
+                </TextBlock.RenderTransform>
+            </TextBlock>
+        </Grid>
+    </Border>
 </UserControl>

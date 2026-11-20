@@ -18,6 +18,12 @@ public partial class PhonebookViewModel : ObservableObject
     [ObservableProperty] private SavedConnection? _selectedConnection;
     [ObservableProperty] private int _viewMode;
 
+    /// <summary>The selected board's line from the call log, shown under the list.</summary>
+    [ObservableProperty] private string _selectedStatsText = string.Empty;
+
+    partial void OnSelectedConnectionChanged(SavedConnection? value) =>
+        SelectedStatsText = value == null ? string.Empty : $"{value.Name}: {App.CallStatsService.Describe(value.Id)}";
+
     public event Action<SavedConnection>? ConnectRequested;
     public event Action<SavedConnection>? EditRequested;
     public event Action? BackRequested;
@@ -63,10 +69,16 @@ public partial class PhonebookViewModel : ObservableObject
 
     public void Refresh()
     {
+        // Load() makes new objects, so the list's selection would be lost (it
+        // happened every time the window came back from a BBS window, which
+        // saves the last call into the phonebook): pick the same board again.
+        var keepId = SelectedConnection?.Id;
         _phonebook.Load();
         Connections.Clear();
         foreach (var conn in _phonebook.Connections)
             Connections.Add(conn);
+        if (keepId != null)
+            SelectedConnection = Connections.FirstOrDefault(c => c.Id == keepId);
     }
 
     [RelayCommand]
@@ -119,9 +131,36 @@ public partial class PhonebookViewModel : ObservableObject
 
     public void MoveConnectionTo(string id, int newIndex)
     {
+        _phonebook.ClearSortState();
+        IsSorted = false;
         _phonebook.MoveTo(id, newIndex);
         Refresh();
-        SelectedConnection = Connections.FirstOrDefault(c => c.Id == id);
+        SelectedConnection = null;
+    }
+
+    [ObservableProperty] private bool _isSorted;
+
+    public string SortButtonLabel => IsSorted ? "UNSORT" : "SORT";
+
+    partial void OnIsSortedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(SortButtonLabel));
+    }
+
+    [RelayCommand]
+    private void ToggleSort()
+    {
+        if (_phonebook.IsSorted)
+        {
+            _phonebook.RestoreCustomOrder();
+            IsSorted = false;
+        }
+        else
+        {
+            _phonebook.SortAlphabetically();
+            IsSorted = true;
+        }
+        Refresh();
     }
 
     [RelayCommand]

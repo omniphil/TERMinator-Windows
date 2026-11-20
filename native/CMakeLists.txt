@@ -285,6 +285,8 @@ set(ENCODE_SOURCES
 set(HASH_SOURCES
     ${HASH_DIR}/crc16.c
     ${HASH_DIR}/crc32.c
+    ${HASH_DIR}/sha1.c
+    ${HASH_DIR}/md5.c
 )
 
 # SBBS3 sources - telnet protocol and file transfer
@@ -309,6 +311,7 @@ set(SYNCTERM_SOURCES
     ${SYNCTERM_DIR}/telnet_io.c
     ${SYNCTERM_DIR}/rlogin.c
     ${SYNCTERM_DIR}/conn_conpty.c
+    ${SYNCTERM_DIR}/conn_websocket.c
 )
 
 # Add SSH and SFTP sources when cryptlib is available
@@ -330,6 +333,24 @@ set(WPF_SOURCES
     ${CMAKE_SOURCE_DIR}/wpf_stubs.c
     ${CMAKE_SOURCE_DIR}/zmodem_bridge.c
     ${CMAKE_SOURCE_DIR}/modplayer_bridge.c
+    # SyncTERM APC: cache, PPM/JXL images, audio (upstream audio_apc.c + xpbeep mixer core)
+    ${CMAKE_SOURCE_DIR}/apc_bridge.c
+    ${CMAKE_SOURCE_DIR}/apc_audio.c
+    ${CMAKE_SOURCE_DIR}/apc_mixer.c
+    ${CMAKE_SOURCE_DIR}/apc_sndfile.c
+    ${CMAKE_SOURCE_DIR}/apc_image.c
+    # TRACE (TERMinator Render And Compute Engine): the TERMinator:TRACE APC commands
+    ${CMAKE_SOURCE_DIR}/trace_bridge.c
+    # Rainwire's window protocol: the Rainwire:WM APC messages (client-drawn windows)
+    ${CMAKE_SOURCE_DIR}/wm_bridge.c
+    # Rainwire's pictures: the TERMinator:Pic APC commands (cached GIF/PNG over the screen)
+    ${CMAKE_SOURCE_DIR}/pic_bridge.c
+    # Rainwire's menus drawn by the app: the Rainwire:UI APC messages (1.1.6)
+    ${CMAKE_SOURCE_DIR}/ui_bridge.c
+    # OSC 8 hyperlinks, OSC 52 clipboard, OSC 0/2 window title, Rainwire:Caps answer (12.62)
+    ${CMAKE_SOURCE_DIR}/osc_ext.c
+    # xterm mouse reports for the main terminal, the way SyncTERM sends them
+    ${CMAKE_SOURCE_DIR}/mouse_bridge.c
 )
 
 # Build shared library (DLL)
@@ -362,6 +383,14 @@ endif()
 target_compile_definitions(syncterm-native PRIVATE
     CIOLIB_NO_BEEP
     SYNCTERM_BRIDGE_EXPORTS
+    WITH_WEBSOCKET
+)
+
+# Headers for the runtime-loaded libjxl and libsndfile (no import libraries: apc_image.c / apc_sndfile.c
+# resolve their functions with GetProcAddress)
+target_include_directories(syncterm-native PRIVATE
+    ${CMAKE_SOURCE_DIR}/jxl/include
+    ${CMAKE_SOURCE_DIR}/sndfile/include
 )
 
 # Suppress MessageBeep in cterm.c — we handle bell in managed C# code.

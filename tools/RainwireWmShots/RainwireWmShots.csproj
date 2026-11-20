@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Draws Rainwire's client-drawn windows offscreen from a live session and saves screenshots, to check the
+       compositor's look without the app (tools/RainwireWmShots/README.md). Outside the app's folder and solution. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>RainwireWmShots</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\TERMinator.Windows\RainwireWm\*.cs" Exclude="..\..\src\TERMinator.Windows\RainwireWm\RainwireDesk.cs;..\..\src\TERMinator.Windows\RainwireWm\WmNative.cs" LinkBase="Linked" />
+  </ItemGroup>
+</Project>

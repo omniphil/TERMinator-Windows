@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -21,6 +23,22 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private string _defaultFont = "Codepage 437 English";
     [ObservableProperty] private int _defaultScreenMode;
     [ObservableProperty] private bool _fontSmoothing;
+    [ObservableProperty] private bool _rainwireGraphicalWindows = true;
+    [ObservableProperty] private bool _boardNotifications;
+    [ObservableProperty] private int _connectionTimeoutIndex = 1;
+
+    // Display
+    [ObservableProperty] private bool _showBootSequence = true;
+    [ObservableProperty] private bool _screensaverEnabled = true;
+    [ObservableProperty] private bool _homeSideBySide;
+    [ObservableProperty] private int _phosphorIndex;
+
+    // Modem
+    [ObservableProperty] private int _emulatedBaudIndex;
+    [ObservableProperty] private bool _showModemLights = true;
+    [ObservableProperty] private bool _keyClicksEnabled = false;
+    [ObservableProperty] private int _keyClickVolume = 3;
+    [ObservableProperty] private string _keyClickVolumeDisplay = "30%";
 
     // File Transfer
     [ObservableProperty] private string _downloadDirectory = string.Empty;
@@ -31,6 +49,28 @@ public partial class SettingsViewModel : ObservableObject
     [ObservableProperty] private int _soundtrackCacheLimitIndex;
     [ObservableProperty] private string _cacheSizeDisplay = "0 MB";
 
+    // TRACE (TERMinator Render And Compute Engine)
+    [ObservableProperty] private bool _traceEnabled = true;
+    [ObservableProperty] private int _traceCacheLimitIndex;
+    [ObservableProperty] private string _traceCacheDisplay = "0 KB";
+
+    /// <summary>What the TRACE cache holds, one row per file, each with its own DELETE.</summary>
+    public ObservableCollection<TraceCacheRow> TraceCacheItems { get; } = [];
+
+    /// <summary>Whether the list of cached files is shown; folded away each time Settings opens.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(TraceCacheToggleText))]
+    private bool _traceCacheExpanded;
+
+    /// <summary>The button that shows or hides the list: "SHOW (3)" / "HIDE".</summary>
+    public string TraceCacheToggleText => TraceCacheExpanded ? "HIDE" : $"SHOW ({TraceCacheItems.Count})";
+
+    [RelayCommand]
+    private void ToggleTraceCache() => TraceCacheExpanded = !TraceCacheExpanded;
+
+    /// <summary>The cached files running modules are using (TraceSessionManager.FilesInUse), which can't be deleted.</summary>
+    public Func<IReadOnlyCollection<string>>? TraceFilesInUse { get; set; }
+
     // Session Logging
     [ObservableProperty] private bool _enableSessionLogging;
     [ObservableProperty] private string _logDirectory = string.Empty;
@@ -38,13 +78,35 @@ public partial class SettingsViewModel : ObservableObject
     public event Action? SaveRequested;
     public event Action? CancelRequested;
 
+    /// <summary>The CRT button: the host opens the CRT / Scanline window (its settings live there, not here).</summary>
+    public event Action? CrtSettingsRequested;
+
+    /// <summary>The TEST SCREENSAVER button: the host plays the screensaver now (works even while it's switched off).</summary>
+    public event Action? ScreensaverTestRequested;
+
+    public string[] PhosphorModes { get; } = ["Color", "Green", "Amber", "White"];
+
+    /// <summary>
+    /// Raised as soon as a phosphor is picked, so the host can show it straight away. Nothing is stored until Save;
+    /// Cancel reloads the stored settings, which moves the pick back and previews the stored mode again.
+    /// </summary>
+    public event Action<string>? PhosphorPreviewRequested;
+
+    partial void OnPhosphorIndexChanged(int value) =>
+        PhosphorPreviewRequested?.Invoke(PhosphorModes[Math.Clamp(value, 0, PhosphorModes.Length - 1)]);
+
     public string[] BellSounds => BellService.BellNames;
     public string[] BellDescriptionsList => BellService.BellDescriptions;
 
     public string[] FontOptions { get; } =
     [
         "Codepage 437 English",
-        "Topaz 1200 Plus"
+        "P0T NOoDLE",
+        "mO'sOul",
+        "MicroKnight Plus",
+        "Topaz Plus",
+        "MicroKnight",
+        "Topaz"
     ];
 
     public string[] ScreenModes { get; } =
@@ -56,8 +118,16 @@ public partial class SettingsViewModel : ObservableObject
         "132x25",
         "132x30",
         "132x40",
-        "132x50"
+        "132x50",
+        "132x60",
+        "C64 40x25 (PETSCII)",
+        "C128 40x25 (PETSCII)",
+        "C128 80x25 (PETSCII)"
     ];
+
+    public string[] ConnectionTimeoutOptions { get; } = AppSettings.ConnectionTimeoutChoices.Select(n => $"{n} seconds").ToArray();
+
+    public string[] BaudRates { get; } = ModemSpeeds.Rates.Select(ModemSpeeds.Label).ToArray();
 
     public string[] CacheLimits { get; } = ["100 MB", "250 MB", "500 MB"];
     private static readonly int[] CacheLimitValues = [100, 250, 500];
@@ -79,6 +149,14 @@ public partial class SettingsViewModel : ObservableObject
         BellVolumeDisplay = $"{value * 10}%";
     }
 
+    partial void OnKeyClickVolumeChanged(int value)
+    {
+        KeyClickVolumeDisplay = $"{value * 10}%";
+    }
+
+    /// <summary>Re-reads the stored settings, e.g. after the command line changed one.</summary>
+    public void Reload() => LoadFromSettings();
+
     private void LoadFromSettings()
     {
         var s = _settingsService.Settings;
@@ -94,6 +172,22 @@ public partial class SettingsViewModel : ObservableObject
         DefaultFont = s.DefaultFont;
         DefaultScreenMode = s.DefaultScreenMode;
         FontSmoothing = s.FontSmoothing;
+        RainwireGraphicalWindows = s.RainwireGraphicalWindows;
+        BoardNotifications = s.BoardNotifications;
+        ConnectionTimeoutIndex = Array.IndexOf(AppSettings.ConnectionTimeoutChoices, AppSettings.ValidConnectionTimeout(s.ConnectionTimeoutSeconds));
+
+        // Display
+        ShowBootSequence = s.ShowBootSequence;
+        ScreensaverEnabled = s.ScreensaverEnabled;
+        HomeSideBySide = s.HomeSideBySide;
+        PhosphorIndex = Math.Max(0, Array.IndexOf(PhosphorModes, s.Phosphor));
+
+        // Modem
+        EmulatedBaudIndex = Math.Max(0, Array.IndexOf(ModemSpeeds.Rates, s.EmulatedBaud));
+        ShowModemLights = s.ShowModemLights;
+        KeyClicksEnabled = s.KeyClicksEnabled;
+        KeyClickVolume = s.KeyClickVolume;
+        OnKeyClickVolumeChanged(KeyClickVolume);
 
         // File Transfer
         DownloadDirectory = s.DownloadDirectory;
@@ -102,8 +196,15 @@ public partial class SettingsViewModel : ObservableObject
         // TAP
         SoundtrackEnabled = s.SoundtrackEnabled;
         SoundtrackCacheLimitIndex = Array.IndexOf(CacheLimitValues, s.SoundtrackCacheLimitMb);
-        if (SoundtrackCacheLimitIndex < 0) SoundtrackCacheLimitIndex = 0; // default 100 MB
+        if (SoundtrackCacheLimitIndex < 0) SoundtrackCacheLimitIndex = 1; // default 250 MB
         UpdateCacheSizeDisplay();
+
+        // TRACE
+        TraceEnabled = s.TraceEnabled;
+        TraceCacheLimitIndex = Array.IndexOf(CacheLimitValues, s.TraceCacheLimitMb);
+        if (TraceCacheLimitIndex < 0) TraceCacheLimitIndex = 2; // default 500 MB
+        TraceCacheExpanded = false;
+        UpdateTraceCacheDisplay();
 
         // Session Logging
         EnableSessionLogging = s.EnableSessionLogging;
@@ -124,6 +225,21 @@ public partial class SettingsViewModel : ObservableObject
         s.DefaultFont = DefaultFont;
         s.DefaultScreenMode = DefaultScreenMode;
         s.FontSmoothing = FontSmoothing;
+        s.RainwireGraphicalWindows = RainwireGraphicalWindows;
+        s.BoardNotifications = BoardNotifications;
+        s.ConnectionTimeoutSeconds = AppSettings.ConnectionTimeoutChoices[Math.Clamp(ConnectionTimeoutIndex, 0, AppSettings.ConnectionTimeoutChoices.Length - 1)];
+
+        // Display
+        s.ShowBootSequence = ShowBootSequence;
+        s.ScreensaverEnabled = ScreensaverEnabled;
+        s.HomeSideBySide = HomeSideBySide;
+        s.Phosphor = PhosphorModes[Math.Clamp(PhosphorIndex, 0, PhosphorModes.Length - 1)];
+
+        // Modem
+        s.EmulatedBaud = ModemSpeeds.Rates[Math.Clamp(EmulatedBaudIndex, 0, ModemSpeeds.Rates.Length - 1)];
+        s.ShowModemLights = ShowModemLights;
+        s.KeyClicksEnabled = KeyClicksEnabled;
+        s.KeyClickVolume = KeyClickVolume;
 
         // File Transfer
         s.DownloadDirectory = DownloadDirectory;
@@ -134,6 +250,12 @@ public partial class SettingsViewModel : ObservableObject
         s.SoundtrackCacheLimitMb = SoundtrackCacheLimitIndex >= 0 && SoundtrackCacheLimitIndex < CacheLimitValues.Length
             ? CacheLimitValues[SoundtrackCacheLimitIndex]
             : 100;
+
+        // TRACE
+        s.TraceEnabled = TraceEnabled;
+        s.TraceCacheLimitMb = TraceCacheLimitIndex >= 0 && TraceCacheLimitIndex < CacheLimitValues.Length
+            ? CacheLimitValues[TraceCacheLimitIndex]
+            : 500;
 
         // Session Logging
         s.EnableSessionLogging = EnableSessionLogging;
@@ -156,6 +278,15 @@ public partial class SettingsViewModel : ObservableObject
         float volume = Math.Clamp(BellVolume / 10f, 0f, 1f);
         App.BellService.PlayBell(BellSoundIndex, volume);
     }
+
+    [RelayCommand]
+    private void OpenCrtSettings() => CrtSettingsRequested?.Invoke();
+
+    [RelayCommand]
+    private void TestScreensaver() => ScreensaverTestRequested?.Invoke();
+
+    [RelayCommand]
+    private void TestKeyClick() => App.KeyClickService.PlayPreview(KeyClickVolume);
 
     [RelayCommand]
     private void BrowseDownloadDir()
@@ -181,7 +312,80 @@ public partial class SettingsViewModel : ObservableObject
         UpdateCacheSizeDisplay();
     }
 
-    public void RefreshCacheSize() => UpdateCacheSizeDisplay();
+    public void RefreshCacheSize()
+    {
+        UpdateCacheSizeDisplay();
+        UpdateTraceCacheDisplay();
+    }
+
+    [RelayCommand]
+    private void ClearTraceCache()
+    {
+        TraceModules.ClearCache([.. TraceFilesInUse?.Invoke() ?? []]);   // what a running module uses stays
+        UpdateTraceCacheDisplay();
+    }
+
+    private void DeleteTraceCacheEntry(string path)
+    {
+        TraceModules.DeleteCached(path, TraceFilesInUse?.Invoke() ?? []);
+        UpdateTraceCacheDisplay();
+    }
+
+    private void UpdateTraceCacheDisplay()
+    {
+        long bytes = TraceModules.GetCacheSize();
+        int count = TraceModules.GetCachedModuleCount();
+        TraceCacheDisplay = $"{FormatCacheBytes(bytes)} ({count} module{(count == 1 ? "" : "s")})";
+
+        var inUse = TraceFilesInUse?.Invoke() ?? [];
+        TraceCacheItems.Clear();
+        foreach (var entry in TraceModules.ListCache())
+        {
+            bool busy = TraceModules.IsInUse(entry.Path, inUse);
+            string path = entry.Path;
+            TraceCacheItems.Add(new TraceCacheRow(DescribeTraceCacheEntry(entry, busy),
+                                                  new RelayCommand(() => DeleteTraceCacheEntry(path), () => !busy)));
+        }
+        OnPropertyChanged(nameof(TraceCacheToggleText));
+    }
+
+    private static string FormatCacheBytes(long bytes) =>
+        bytes < 1024 * 1024 ? $"{bytes / 1024.0:F0} KB" : $"{bytes / (1024.0 * 1024.0):F1} MB";
+
+    /// <summary>
+    /// "tyrian · game · 396 KB · Absinthe BBS · used today": the door's module id (Unknown when it was cached before
+    /// TERMinator recorded that), game (the module) or data (an asset), size, the board (left out when not known), and
+    /// when it was last used, or "in use" while a running module has it.
+    /// </summary>
+    private static string DescribeTraceCacheEntry(TraceModules.CacheEntry entry, bool inUse)
+    {
+        // A file the player imported: "Wing Commander · your file · 4.1 MB · 2 boards allowed · used today"
+        if (entry.Imported)
+            return string.Join(" · ", entry.Name ?? "Imported file", "your file", FormatCacheBytes(entry.Size),
+                               entry.GrantCount == 1 ? "1 board allowed" : $"{entry.GrantCount} boards allowed",
+                               inUse ? "in use" : FormatLastUsed(entry.LastUsedUtc));
+        var parts = new List<string>
+        {
+            entry.ModuleId ?? "Unknown",
+            entry.IsAsset ? "data" : "game",
+            FormatCacheBytes(entry.Size),
+        };
+        if (entry.Bbs != null)
+            parts.Add(entry.Bbs);
+        parts.Add(inUse ? "in use" : FormatLastUsed(entry.LastUsedUtc));
+        return string.Join(" · ", parts);
+    }
+
+    /// <summary>"used today", "used yesterday", "used 5 days ago" (under 30 days), else "used Sep 3, 2026".</summary>
+    private static string FormatLastUsed(DateTime utc)
+    {
+        DateTime local = utc.ToLocalTime();
+        int days = (DateTime.Today - local.Date).Days;
+        return days <= 0 ? "used today"
+            : days == 1 ? "used yesterday"
+            : days < 30 ? $"used {days} days ago"
+            : $"used {local.ToString("MMM d, yyyy", CultureInfo.InvariantCulture)}";
+    }
 
     private void UpdateCacheSizeDisplay()
     {
@@ -208,3 +412,6 @@ public partial class SettingsViewModel : ObservableObject
         }
     }
 }
+
+/// <summary>One file in the TRACE cache, as Settings lists it; Delete is disabled while a running module uses it.</summary>
+public sealed record TraceCacheRow(string Text, IRelayCommand DeleteCommand);

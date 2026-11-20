@@ -1,8 +1,10 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using TERMinator.Windows.Controls;
 using TERMinator.Windows.Models;
 using TERMinator.Windows.ViewModels;
 
@@ -12,6 +14,9 @@ public partial class PhonebookView : UserControl
 {
     private Point _dragStartPoint;
     private SavedConnection? _draggedItem;
+    private ListBoxItem? _draggedContainer;
+    private DragAdorner? _dragAdorner;
+
 
     public PhonebookView()
     {
@@ -62,12 +67,19 @@ public partial class PhonebookView : UserControl
     private void TileList_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         _dragStartPoint = e.GetPosition(null);
-        _draggedItem = GetItemAtPoint(e);
+        _draggedContainer = FindListBoxItem(e.OriginalSource as DependencyObject);
+        _draggedItem = _draggedContainer?.DataContext as SavedConnection;
+    }
+
+    private void TileList_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        _draggedItem = null;
+        _draggedContainer = null;
     }
 
     private void TileList_PreviewMouseMove(object sender, MouseEventArgs e)
     {
-        if (e.LeftButton != MouseButtonState.Pressed || _draggedItem == null)
+        if (e.LeftButton != MouseButtonState.Pressed || _draggedItem == null || _draggedContainer == null)
             return;
 
         var pos = e.GetPosition(null);
@@ -76,18 +88,42 @@ public partial class PhonebookView : UserControl
         if (Math.Abs(diff.X) > SystemParameters.MinimumHorizontalDragDistance ||
             Math.Abs(diff.Y) > SystemParameters.MinimumVerticalDragDistance)
         {
+            // Fade the source item
+            _draggedContainer.Opacity = 0.3;
+
+            // Create adorner
+            var adornerLayer = AdornerLayer.GetAdornerLayer(TileList);
+            if (adornerLayer != null)
+            {
+                var mousePos = e.GetPosition(TileList);
+                _dragAdorner = new DragAdorner(TileList, _draggedContainer, mousePos);
+                adornerLayer.Add(_dragAdorner);
+            }
+
             var data = new DataObject(typeof(SavedConnection), _draggedItem);
             DragDrop.DoDragDrop(TileList, data, DragDropEffects.Move);
+
+            // Clean up after drag ends (drop or cancel)
+            RemoveDragAdorner();
+            if (_draggedContainer != null)
+                _draggedContainer.Opacity = 1.0;
             _draggedItem = null;
+            _draggedContainer = null;
         }
     }
 
     private void TileList_DragOver(object sender, DragEventArgs e)
     {
         if (e.Data.GetDataPresent(typeof(SavedConnection)))
+        {
             e.Effects = DragDropEffects.Move;
+            // Update adorner position
+            _dragAdorner?.UpdatePosition(e.GetPosition(TileList));
+        }
         else
+        {
             e.Effects = DragDropEffects.None;
+        }
         e.Handled = true;
     }
 
@@ -115,13 +151,20 @@ public partial class PhonebookView : UserControl
             vm.MoveConnectionTo(dragged.Id, targetIndex);
     }
 
-    private SavedConnection? GetItemAtPoint(MouseButtonEventArgs e)
+    private void RemoveDragAdorner()
     {
-        var element = e.OriginalSource as DependencyObject;
+        if (_dragAdorner == null) return;
+        var adornerLayer = AdornerLayer.GetAdornerLayer(TileList);
+        adornerLayer?.Remove(_dragAdorner);
+        _dragAdorner = null;
+    }
+
+    private ListBoxItem? FindListBoxItem(DependencyObject? element)
+    {
         while (element != null)
         {
             if (element is ListBoxItem item)
-                return item.DataContext as SavedConnection;
+                return item;
             element = VisualTreeHelper.GetParent(element);
         }
         return null;
@@ -133,13 +176,7 @@ public partial class PhonebookView : UserControl
         var hit = VisualTreeHelper.HitTest(TileList, pos);
         if (hit?.VisualHit == null) return null;
 
-        DependencyObject? element = hit.VisualHit;
-        while (element != null)
-        {
-            if (element is ListBoxItem item)
-                return item.DataContext as SavedConnection;
-            element = VisualTreeHelper.GetParent(element);
-        }
-        return null;
+        var item = FindListBoxItem(hit.VisualHit);
+        return item?.DataContext as SavedConnection;
     }
 }

@@ -19,6 +19,7 @@
 
 #include "safe_math.h"
 #include "wpf_ciolib.h"
+#include "pic_bridge.h"
 #include "ciolib.h"
 #include "vidmodes.h"
 
@@ -52,6 +53,10 @@ extern struct conio_font_data_struct conio_fontdata[257];
 // Current font ID tracked in syncterm_bridge.c (non-static for cross-TU access)
 extern int g_current_font_id;
 
+/* Font slot tracking – mirrors bitmap_con.c's default_font / current_font[] */
+static int wpf_default_font = 0;
+static int wpf_current_font[4] = {0, 0, 0, 0};
+
 // Video flags (CIOLIB_VIDEO_BGBRIGHT etc.) stored by setvideoflags/getvideoflags
 static volatile int wpf_video_flags = 0;
 
@@ -82,7 +87,20 @@ static struct wpf_screen_state {
     int pixel_height;          // Buffer height in pixels
     int pixel_dirty;           // New data since last read
     int pixel_has_data;        // ANY sixel data has been written
+    // Changed-pixel rectangle since the app last copied the layer (inclusive; x1 < x0 = none recorded,
+    // so a dirty layer with no rectangle copies whole)
+    int pixel_dirty_x0;
+    int pixel_dirty_y0;
+    int pixel_dirty_x1;
+    int pixel_dirty_y1;
     int char_pixel_height;     // Character cell height in pixels (e.g. 16 for 8x16 font)
+    int vmode_override;        // Explicit ciolib video mode (C64_40X25 etc.), -1 = derive from geometry
+    // Scanline-based cursor state (matching bitmap_con.c)
+    int curs_start;            // Top scanline of cursor within cell
+    int curs_end;              // Bottom scanline of cursor within cell
+    int curs_blinks;           // Whether cursor blinks (1=yes, 0=steady)
+    int default_curs_start;    // Default curs_start for _NORMALCURSOR
+    int default_curs_end;      // Default curs_end for _NORMALCURSOR
 } wpf_state = {
     .screen = NULL,
     .width = 80,
@@ -124,7 +142,15 @@ static struct wpf_screen_state {
     .pixel_height = 0,
     .pixel_dirty = 0,
     .pixel_has_data = 0,
-    .char_pixel_height = 0
+    .pixel_dirty_x1 = -1,
+    .pixel_dirty_y1 = -1,
+    .char_pixel_height = 0,
+    .vmode_override = -1,
+    .curs_start = 14,
+    .curs_end = 15,
+    .curs_blinks = 1,
+    .default_curs_start = 14,
+    .default_curs_end = 15
 };
 
 // Forward declarations
@@ -142,6 +168,8 @@ static int wpf_wherey(void);
 static int wpf_putch(int c);
 static void wpf_gotoxy(int x, int y);
 static void wpf_clrscr(void);
+static int wpf_current_vmode(void);
+static void wpf_apply_mode_cursor_locked(void);
 static void wpf_gettextinfo(struct text_info *info);
 static void wpf_setcursortype(int type);
 static int wpf_getch(void);
@@ -194,11 +222,71 @@ int wpf_ciolib_get_cursor_y(void) {
 }
 
 int wpf_ciolib_is_cursor_visible(void) {
-    return wpf_state.cursor_visible && wpf_state.cursor_type != _NOCURSOR;
+    /* Match cursor_visible_locked() from bitmap_con.c:383-396 */
+    if (!wpf_state.cursor_visible)
+        return 0;
+    if (wpf_state.curs_start > wpf_state.curs_end)
+        return 0;
+    return 1;  /* Blink phase handled in C# timer */
 }
 
 int wpf_ciolib_get_cursor_type(void) {
     return wpf_state.cursor_type;
+}
+
+int wpf_ciolib_get_cursor_start(void) {
+    return wpf_state.curs_start;
+}
+
+int wpf_ciolib_get_cursor_end(void) {
+    return wpf_state.curs_end;
+}
+
+int wpf_ciolib_get_cursor_blinks(void) {
+    return wpf_state.curs_blinks;
+}
+
+/* Resolve ciolib_fg to an RGB color, matching color_value() in bitmap_con.c.
+ * Returns 0x00RRGGBB. If ciolib_fg has CIOLIB_COLOR_RGB set, returns raw RGB.
+ * Otherwise looks up the palette. */
+uint32_t wpf_ciolib_get_fg_color(void) {
+    uint32_t col = ciolib_fg;
+    if (col & 0x80000000u)  /* CIOLIB_COLOR_RGB */
+        return col & 0x00FFFFFFu;
+    uint32_t idx = col & 0x00FFFFFFu;
+    if (idx < sizeof(wpf_state.palette) / sizeof(wpf_state.palette[0]))
+        return wpf_state.palette[idx] & 0x00FFFFFFu;
+    return wpf_state.palette[7] & 0x00FFFFFFu;  /* fallback: light gray */
+}
+
+int wpf_ciolib_get_char_pixel_height(void) {
+    return wpf_state.char_pixel_height;
+}
+
+/* Match bitmap_setcustomcursor() from bitmap_con.c:1949-1968 */
+void wpf_ciolib_set_custom_cursor(int s, int e, int r, int b, int v) {
+    double ratio;
+
+    EnterCriticalSection(&wpf_state.mutex);
+    if (r == 0)
+        ratio = 1;
+    else {
+        int charh = wpf_state.char_pixel_height > 0 ? wpf_state.char_pixel_height : 16;
+        ratio = charh / r;  /* integer division, matching bitmap_con.c exactly */
+    }
+    if (s >= 0)
+        wpf_state.curs_start = (int)(s * ratio);
+    if (e >= 0)
+        wpf_state.curs_end = (int)(e * ratio);
+    if (b >= 0)
+        wpf_state.curs_blinks = b;
+    if (v >= 0)
+        wpf_state.cursor_visible = v;
+    wpf_state.dirty = 1;
+    LeaveCriticalSection(&wpf_state.mutex);
+
+    LOGI("wpf_ciolib_set_custom_cursor: s=%d e=%d r=%d b=%d v=%d -> curs_start=%d curs_end=%d blinks=%d visible=%d",
+         s, e, r, b, v, wpf_state.curs_start, wpf_state.curs_end, wpf_state.curs_blinks, wpf_state.cursor_visible);
 }
 
 int wpf_ciolib_is_dirty(void) {
@@ -305,9 +393,43 @@ void wpf_ciolib_push_input_buffer(const unsigned char *buf, int len) {
 #define CIOLIB_COLOR_RGB 0x80000000
 #endif
 
+// Grow the changed-pixel rectangle (inclusive pixel coordinates) and flag the layer dirty.
+// Caller holds the state mutex.
+static void mark_pixels_dirty(int x0, int y0, int x1, int y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 < x0 || y1 < y0)
+        return;
+    if (wpf_state.pixel_dirty_x1 < wpf_state.pixel_dirty_x0) {
+        wpf_state.pixel_dirty_x0 = x0;
+        wpf_state.pixel_dirty_y0 = y0;
+        wpf_state.pixel_dirty_x1 = x1;
+        wpf_state.pixel_dirty_y1 = y1;
+    } else {
+        if (x0 < wpf_state.pixel_dirty_x0) wpf_state.pixel_dirty_x0 = x0;
+        if (y0 < wpf_state.pixel_dirty_y0) wpf_state.pixel_dirty_y0 = y0;
+        if (x1 > wpf_state.pixel_dirty_x1) wpf_state.pixel_dirty_x1 = x1;
+        if (y1 > wpf_state.pixel_dirty_y1) wpf_state.pixel_dirty_y1 = y1;
+    }
+    wpf_state.pixel_dirty = 1;
+}
+
+static void mark_all_pixels_dirty(void) {
+    mark_pixels_dirty(0, 0, 0x3FFFFFFF, 0x3FFFFFFF);   /* clamped to the buffer when copied */
+}
+
+static void reset_pixels_dirty(void) {
+    wpf_state.pixel_dirty = 0;
+    wpf_state.pixel_dirty_x0 = 0;
+    wpf_state.pixel_dirty_y0 = 0;
+    wpf_state.pixel_dirty_x1 = -1;
+    wpf_state.pixel_dirty_y1 = -1;
+}
+
 // Ensure pixel buffer is large enough; lazy allocate/grow
 static void ensure_pixel_buffer(int w, int h) {
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return;
+
     if (wpf_state.pixel_buffer != NULL &&
         wpf_state.pixel_width >= w && wpf_state.pixel_height >= h) {
         return;  // Already large enough
@@ -317,14 +439,14 @@ static void ensure_pixel_buffer(int w, int h) {
     int new_w = (w > wpf_state.pixel_width) ? w : wpf_state.pixel_width;
     int new_h = (h > wpf_state.pixel_height) ? h : wpf_state.pixel_height;
 
-    // Validate allocation size
-    size_t new_size = (size_t)new_w * (size_t)new_h * sizeof(uint32_t);
-    if (new_size == 0 || new_size > 16 * 1024 * 1024) {  // 16MB max
-        LOGE("Pixel buffer too large: %dx%d (%zu bytes)", new_w, new_h, new_size);
+    size_t new_size;
+    if (!safe_mult_size((size_t)new_w, (size_t)new_h, &new_size) ||
+        !safe_mult_size(new_size, sizeof(uint32_t), &new_size)) {
+        LOGE("Pixel buffer size overflow: %dx%d", new_w, new_h);
         return;
     }
 
-    uint32_t *new_buf = (uint32_t *)calloc(new_size, 1);  // calloc zeros = transparent
+    uint32_t *new_buf = (uint32_t *)calloc(1, new_size);  // calloc zeros = transparent
     if (!new_buf) {
         LOGE("Failed to allocate pixel buffer %dx%d", new_w, new_h);
         return;
@@ -345,6 +467,7 @@ static void ensure_pixel_buffer(int w, int h) {
     wpf_state.pixel_buffer = new_buf;
     wpf_state.pixel_width = new_w;
     wpf_state.pixel_height = new_h;
+    mark_all_pixels_dirty();   /* new size: the app re-creates its bitmap and takes everything */
 }
 
 // Resolve a ciolib color value to ARGB (fully opaque)
@@ -365,12 +488,16 @@ static uint32_t resolve_pixel_color(uint32_t col) {
 
 // Clear pixel buffer
 void wpf_ciolib_clear_pixels(void) {
-    if (wpf_state.pixel_buffer && wpf_state.pixel_width > 0 && wpf_state.pixel_height > 0) {
-        memset(wpf_state.pixel_buffer, 0,
-               (size_t)wpf_state.pixel_width * wpf_state.pixel_height * sizeof(uint32_t));
-        wpf_state.pixel_dirty = 1;
+    EnterCriticalSection(&wpf_state.mutex);
+    if (wpf_state.pixel_buffer != NULL) {
+        size_t buf_size;
+        if (safe_mult_size((size_t)wpf_state.pixel_width, (size_t)wpf_state.pixel_height, &buf_size)) {
+            memset(wpf_state.pixel_buffer, 0, buf_size * sizeof(uint32_t));
+        }
+        mark_all_pixels_dirty();
         wpf_state.pixel_has_data = 0;
     }
+    LeaveCriticalSection(&wpf_state.mutex);
 }
 
 // Sixel setpixels implementation
@@ -389,39 +516,44 @@ int wpf_ciolib_setpixels(uint32_t sx, uint32_t sy, uint32_t ex, uint32_t ey,
         return 0;
     }
 
-    uint32_t pw = pixels->width;
+    int buf_w = wpf_state.pixel_width;
+    int buf_h = wpf_state.pixel_height;
 
-    for (uint32_t py = sy; py <= ey; py++) {
-        uint32_t src_y = py - sy + y_off;
-        if (py >= (uint32_t)wpf_state.pixel_height) continue;
+    for (uint32_t dst_y = sy; dst_y <= ey; dst_y++) {
+        if ((int)dst_y >= buf_h) break;
+        uint32_t src_y = dst_y - sy + y_off;
+        if (src_y >= pixels->height) break;
 
-        for (uint32_t px = sx; px <= ex; px++) {
-            uint32_t src_x = px - sx + x_off;
-            if (px >= (uint32_t)wpf_state.pixel_width) continue;
+        for (uint32_t dst_x = sx; dst_x <= ex; dst_x++) {
+            if ((int)dst_x >= buf_w) break;
+            uint32_t src_x = dst_x - sx + x_off;
+            if (src_x >= pixels->width) break;
 
             // Check mask
             if (mask && mask->bits) {
-                uint32_t mask_x = px - sx + mx_off;
-                uint32_t mask_y = py - sy + my_off;
-                uint32_t mask_idx = mask_y * mask->width + mask_x;
-                uint32_t byte_idx = mask_idx / 8;
-                uint32_t bit_idx = mask_idx % 8;
-                if (byte_idx < (uint32_t)(mask->width * mask->height + 7) / 8) {
-                    if (!(mask->bits[byte_idx] & (0x80 >> bit_idx))) {
-                        continue;  // Mask bit not set, skip pixel
+                uint32_t mask_x = dst_x - sx + mx_off;
+                uint32_t mask_y = dst_y - sy + my_off;
+                if (mask_x < mask->width && mask_y < mask->height) {
+                    /* One continuous bit run across the whole mask, as cterm's sixel mask, the APC PBM decoder
+                     * and upstream bitmap_con.c write it (rows don't start on a fresh byte). */
+                    size_t mask_pos = (size_t)mask_y * mask->width + mask_x;
+                    size_t mask_byte_idx = mask_pos / 8;
+                    uint8_t mask_bit = 0x80 >> (mask_pos % 8);
+                    if (!(mask->bits[mask_byte_idx] & mask_bit)) {
+                        continue;  // Mask bit clear: skip this pixel
                     }
                 }
             }
 
-            uint32_t src_idx = src_y * pw + src_x;
-            uint32_t dst_idx = py * (uint32_t)wpf_state.pixel_width + px;
-
-            uint32_t color = resolve_pixel_color(pixels->pixels[src_idx]);
-            wpf_state.pixel_buffer[dst_idx] = color;
+            uint32_t src_idx = src_y * pixels->width + src_x;
+            uint32_t dst_idx = dst_y * (uint32_t)buf_w + dst_x;
+            wpf_state.pixel_buffer[dst_idx] = resolve_pixel_color(pixels->pixels[src_idx]);
         }
     }
 
-    wpf_state.pixel_dirty = 1;
+    mark_pixels_dirty((int)sx, (int)sy,
+                      (int)ex < buf_w ? (int)ex : buf_w - 1,
+                      (int)ey < buf_h ? (int)ey : buf_h - 1);
     wpf_state.pixel_has_data = 1;
 
     LeaveCriticalSection(&wpf_state.mutex);
@@ -438,7 +570,71 @@ int wpf_ciolib_is_pixel_dirty(void) {
 }
 
 void wpf_ciolib_clear_pixel_dirty(void) {
-    wpf_state.pixel_dirty = 0;
+    reset_pixels_dirty();
+}
+
+// Copy the layer's changed rectangle straight into dest (dest_w x dest_h ARGB, dest_stride pixels per row)
+// and clear the dirty state; full copies everything. Returns the pixels copied, 0 when there is nothing to
+// copy, or -1 when dest isn't the layer's size (nothing copied, still dirty). *bw x *bh is always the size.
+int wpf_ciolib_copy_dirty_pixels(uint32_t *dest, int dest_w, int dest_h, int dest_stride, int full,
+                                 int *x, int *y, int *w, int *h, int *bw, int *bh) {
+    int ret = 0;
+    int pw;
+    int ph;
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+
+    EnterCriticalSection(&wpf_state.mutex);
+    pw = wpf_state.pixel_width;
+    ph = wpf_state.pixel_height;
+    *bw = pw;
+    *bh = ph;
+    *x = *y = *w = *h = 0;
+    if (wpf_state.pixel_buffer == NULL || !wpf_state.pixel_has_data || pw <= 0 || ph <= 0) {
+        /* Nothing to show (the app drops its overlay): clear the flag, or the poll loop asks for a redraw every cycle */
+        reset_pixels_dirty();
+        goto done;
+    }
+    if (dest == NULL)
+        goto done;
+    if (dest_w != pw || dest_h != ph || dest_stride < pw) {
+        ret = -1;
+        goto done;
+    }
+    if (!full && !wpf_state.pixel_dirty)
+        goto done;
+
+    x0 = 0;
+    y0 = 0;
+    x1 = pw - 1;
+    y1 = ph - 1;
+    if (!full && wpf_state.pixel_dirty_x1 >= wpf_state.pixel_dirty_x0
+        && wpf_state.pixel_dirty_y1 >= wpf_state.pixel_dirty_y0) {
+        if (wpf_state.pixel_dirty_x0 > x0) x0 = wpf_state.pixel_dirty_x0;
+        if (wpf_state.pixel_dirty_y0 > y0) y0 = wpf_state.pixel_dirty_y0;
+        if (wpf_state.pixel_dirty_x1 < x1) x1 = wpf_state.pixel_dirty_x1;
+        if (wpf_state.pixel_dirty_y1 < y1) y1 = wpf_state.pixel_dirty_y1;
+    }
+    if (x1 >= x0 && y1 >= y0) {
+        int rw = x1 - x0 + 1;
+        for (int row = y0; row <= y1; row++) {
+            memcpy(dest + (size_t)row * (size_t)dest_stride + (size_t)x0,
+                   wpf_state.pixel_buffer + (size_t)row * (size_t)pw + (size_t)x0,
+                   (size_t)rw * sizeof(uint32_t));
+        }
+        *x = x0;
+        *y = y0;
+        *w = rw;
+        *h = y1 - y0 + 1;
+        ret = rw * (y1 - y0 + 1);
+    }
+    reset_pixels_dirty();
+
+done:
+    LeaveCriticalSection(&wpf_state.mutex);
+    return ret;
 }
 
 uint32_t* wpf_ciolib_get_pixel_buffer(void) {
@@ -456,9 +652,95 @@ int wpf_ciolib_get_pixel_height(void) {
 // Set the character cell pixel height (e.g. 16 for 8x16 font)
 void wpf_ciolib_set_char_pixel_height(int h) {
     wpf_state.char_pixel_height = h;
+    /* Cursor scanlines are relative to the cell — a new cell height retargets them. */
+    wpf_ciolib_apply_mode_cursor();
 }
 
 // Implementation functions
+/*
+ * ---- Sixel pixel-layer clearing for PARTIAL erases -------------------------
+ *
+ * Sixel graphics live in their own ARGB framebuffer (pixel_buffer) that is
+ * composited over the text grid; the text cells in `screen` know nothing about
+ * them. Until 2026-08-17 the ONLY thing that ever cleared that framebuffer was
+ * clrscr(), i.e. ESC[2J. Every PARTIAL erase — ESC[J / ESC[0J (erase below),
+ * ESC[1J (erase above) and ESC[K in all its forms — clears cterm's text cells
+ * through clreol()/clear2bol() and never touched the pixels, so sixel images
+ * stayed on screen as ghosts underneath the fresh text.
+ *
+ * That asymmetry is why this only reproduced on some boards: Synchronet clears
+ * with ESC[2J and happened to hit the one path that worked, while Mystic uses
+ * the erase-below form and left its sixels behind on every screen change.
+ *
+ * Cell geometry comes from vparams — the SAME table cterm derives its sixel
+ * coordinates from — so the rectangle wiped here can never drift away from
+ * where setpixels() actually wrote.
+ */
+static void wpf_cell_pixel_size(int *cwp, int *chp) {
+    int cols = wpf_state.width;
+    int rows = wpf_state.height;
+    int charh = wpf_state.char_pixel_height;
+    int cw = 0, ch = 0;
+
+    if (wpf_state.vmode_override >= 0) {
+        for (size_t i = 0; i < NUMMODES; i++) {
+            if (vparams[i].mode == wpf_state.vmode_override) {
+                cw = vparams[i].charwidth;
+                ch = vparams[i].charheight;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; cw == 0 && i < NUMMODES; i++) {
+        if (vparams[i].cols != cols || vparams[i].rows != rows)
+            continue;
+        if (charh > 0 && vparams[i].charheight == charh) {
+            cw = vparams[i].charwidth;      /* geometry AND cell height agree */
+            ch = vparams[i].charheight;
+            break;
+        }
+        if (cw == 0) {                      /* geometry alone — remember the first */
+            cw = vparams[i].charwidth;
+            ch = vparams[i].charheight;
+        }
+    }
+    if (cw <= 0) cw = 8;
+    if (ch <= 0) ch = (charh > 0) ? charh : 16;
+    if (cwp) *cwp = cw;
+    if (chp) *chp = ch;
+}
+
+/* Wipe the sixel pixels under a rectangle of TEXT CELLS (1-based, inclusive).
+ * Caller must already hold the state mutex.
+ *
+ * NOTE: pixel_has_data is deliberately left SET — pixels may well survive
+ * outside this rectangle, and only a full clear may claim the layer is empty. */
+static void wpf_clear_pixel_cells(int sx, int sy, int ex, int ey) {
+    if (wpf_state.pixel_buffer == NULL || !wpf_state.pixel_has_data)
+        return;
+
+    int cw, ch;
+    wpf_cell_pixel_size(&cw, &ch);
+
+    long px0 = (long)(sx - 1) * cw;
+    long py0 = (long)(sy - 1) * ch;
+    long px1 = (long)ex * cw - 1;
+    long py1 = (long)ey * ch - 1;
+
+    if (px0 < 0) px0 = 0;
+    if (py0 < 0) py0 = 0;
+    if (px1 > (long)wpf_state.pixel_width - 1)  px1 = (long)wpf_state.pixel_width - 1;
+    if (py1 > (long)wpf_state.pixel_height - 1) py1 = (long)wpf_state.pixel_height - 1;
+    if (px1 < px0 || py1 < py0)
+        return;
+
+    for (long yy = py0; yy <= py1; yy++) {
+        memset(wpf_state.pixel_buffer + (size_t)yy * (size_t)wpf_state.pixel_width + (size_t)px0,
+               0, (size_t)(px1 - px0 + 1) * sizeof(uint32_t));
+    }
+    mark_pixels_dirty((int)px0, (int)py0, (int)px1, (int)py1);
+}
+
 static void wpf_clreol(void) {
     EnterCriticalSection(&wpf_state.mutex);
     int y = wpf_state.cursor_y - 1;
@@ -477,9 +759,15 @@ static void wpf_clreol(void) {
             wpf_state.screen[idx].flags = wpf_state.current_flags & ~VMEM_FLAG_UNDERLINE;
         }
         mark_region_dirty(x, y, wpf_state.width - 1, y);
+        /* An erase drops the graphics under it too, not just the text. */
+        wpf_clear_pixel_cells(x + 1, y + 1, wpf_state.width, y + 1);
     }
     LeaveCriticalSection(&wpf_state.mutex);
 }
+
+/* Set by wpf_movetext around its text copy: moving text isn't writing it, and the pixel layer moves on its
+ * own there, so the pixels under the destination must survive. */
+static int g_moving_text = 0;
 
 static int wpf_puttext(int sx, int sy, int ex, int ey, void *buf) {
     // Convert legacy format to vmem and call vmem_puttext
@@ -542,6 +830,9 @@ static int wpf_puttext(int sx, int sy, int ex, int ey, void *buf) {
             }
         }
         mark_region_dirty(sx - 1, sy - 1, ex - 1, ey - 1);
+        /* Text written over graphics replaces them, as in SyncTERM's single framebuffer */
+        if (!g_moving_text)
+            wpf_clear_pixel_cells(sx, sy, ex, ey);
     }
     LeaveCriticalSection(&wpf_state.mutex);
     return 1;
@@ -580,6 +871,9 @@ static int wpf_vmem_puttext(int sx, int sy, int ex, int ey, struct vmem_cell *bu
             }
         }
         mark_region_dirty(sx - 1, sy - 1, ex - 1, ey - 1);
+        /* Text written over graphics replaces them, as in SyncTERM's single framebuffer */
+        if (!g_moving_text)
+            wpf_clear_pixel_cells(sx, sy, ex, ey);
     }
     LeaveCriticalSection(&wpf_state.mutex);
     return 1;
@@ -746,6 +1040,7 @@ static int wpf_putch(int c) {
             wpf_state.screen[idx].font = 0;
             wpf_state.screen[idx].flags = wpf_state.current_flags;
             mark_cell_dirty(x, y);
+            wpf_clear_pixel_cells(x + 1, y + 1, x + 1, y + 1);  /* text replaces graphics under it */
 
             // Advance cursor
             wpf_state.cursor_x++;
@@ -795,8 +1090,123 @@ static void wpf_clrscr(void) {
         if (wpf_state.pixel_has_data) {
             wpf_ciolib_clear_pixels();
         }
+        // ...and Rainwire's TERMinator:Pic pictures, in stream order with the commands around it (pic_bridge.c)
+        pic_screen_cleared();
         mark_screen_dirty();
     }
+    LeaveCriticalSection(&wpf_state.mutex);
+}
+
+/*
+ * The video mode that matches the screen we are ACTUALLY drawing.
+ *
+ * This used to be hardcoded to C80, which is a real bug for sixel graphics: cterm derives
+ * sixel geometry from vparams[find_vmode(currmode)], and C80 declares an 8x16 character
+ * cell. That is right for 80x25 and 80x30, but wrong for every 8-pixel-tall mode we ship
+ * (80x43, 80x50, 132x43, 132x50 and 132x60) — sixels were placed and scaled against a cell
+ * twice their true height, so they landed on the wrong row and came out 2x too tall.
+ * charwidth is 8 across all of these, so it was a vertical-only defect.
+ *
+ * Look the mode up by the dimensions we are running. When the loaded font's height is known
+ * prefer an entry that also matches it, which disambiguates modes sharing a geometry (e.g.
+ * C80X50 vs C4350) and keeps us honest if a board loads an unusual font. vparams is the very
+ * table cterm reads, so this mapping cannot drift away from it.
+ *
+ * Falls back to C80 — the old behaviour — if nothing matches.
+ */
+static int wpf_current_vmode(void) {
+    int cols = wpf_state.width;
+    int rows = wpf_state.height;
+    int charh = wpf_state.char_pixel_height;
+    int best = -1;
+
+    /* An explicit mode (Commodore/Atari emulation) wins over geometry inference:
+       40x25 with an 8x8 font is ambiguous between C40 and C64_40X25, and cterm keys
+       its PETSCII colour table and attr defaults off currmode. */
+    if (wpf_state.vmode_override >= 0)
+        return wpf_state.vmode_override;
+
+    for (size_t i = 0; i < NUMMODES; i++) {
+        if (vparams[i].cols != cols || vparams[i].rows != rows)
+            continue;
+        if (charh > 0 && vparams[i].charheight == charh)
+            return vparams[i].mode;     /* geometry AND cell height agree */
+        if (best == -1)
+            best = vparams[i].mode;     /* geometry alone — remember the first */
+    }
+    return (best == -1) ? C80 : best;
+}
+
+/* Cell height (pixels) for the active mode. Prefers the height of the font actually
+   loaded; falls back to what vparams declares, then to the 8x16 VGA default. */
+static int wpf_active_char_height(void) {
+    if (wpf_state.char_pixel_height > 0)
+        return wpf_state.char_pixel_height;
+
+    int mode = wpf_current_vmode();
+    for (size_t i = 0; i < NUMMODES; i++) {
+        if (vparams[i].mode == mode && vparams[i].charheight > 0)
+            return vparams[i].charheight;
+    }
+    return 16;
+}
+
+/*
+ * Adopt the cursor scanlines the ACTIVE VIDEO MODE declares.
+ *
+ * ⚠️ curs_start/curs_end are scanlines WITHIN the character cell, and they are not
+ * portable between cell heights. vparams gives 14..15 for a 16-pixel cell (the VGA
+ * underline), 7..7 for an 8-pixel one (80x50, 132x60...) and 0..7 — a full authentic
+ * BLOCK — for the Commodore modes. This state used to hard-code the 16-pixel 14/15
+ * for every mode and never revisit it, so on any 8-pixel cell the cursor was painted
+ * at scanlines 14..15 of an 8-high cell: a thin bar the best part of a ROW BELOW the
+ * character it belongs to. That is what PETSCII boards showed — typing landed in the
+ * right place, the cursor sat one line down.
+ *
+ * Key this off vparams, the same table cterm and the sixel geometry read, so the
+ * three can never drift apart. Call it whenever the mode, the geometry or the loaded
+ * font height changes.
+ *
+ * Caller must hold wpf_state.mutex.
+ */
+static void wpf_apply_mode_cursor_locked(void) {
+    int mode = wpf_current_vmode();
+    int s = -1, e = -1;
+
+    for (size_t i = 0; i < NUMMODES; i++) {
+        if (vparams[i].mode == mode) {
+            s = vparams[i].curs_start;
+            e = vparams[i].curs_end;
+            break;
+        }
+    }
+    if (s < 0 || e < 0 || s > e) {
+        /* Unknown mode: bottom two scanlines of whatever cell we have. */
+        int charh = wpf_active_char_height();
+        s = charh - 2;
+        e = charh - 1;
+        if (s < 0) s = 0;
+    }
+
+    if (wpf_state.default_curs_start == s && wpf_state.default_curs_end == e)
+        return;
+
+    wpf_state.default_curs_start = s;
+    wpf_state.default_curs_end = e;
+
+    /* _NOCURSOR and _SOLIDCURSOR carry scanlines of their own (and setcustomcursor
+       overrides both); only the normal cursor follows the mode default. */
+    if (wpf_state.cursor_type == _NORMALCURSOR) {
+        wpf_state.curs_start = s;
+        wpf_state.curs_end = e;
+    }
+    wpf_state.dirty = 1;
+}
+
+/* Public entry point — locks, then applies. */
+void wpf_ciolib_apply_mode_cursor(void) {
+    EnterCriticalSection(&wpf_state.mutex);
+    wpf_apply_mode_cursor_locked();
     LeaveCriticalSection(&wpf_state.mutex);
 }
 
@@ -809,7 +1219,7 @@ static void wpf_gettextinfo(struct text_info *info) {
     info->winbottom = wpf_state.height;
     info->attribute = wpf_state.current_attr;
     info->normattr = 7;
-    info->currmode = C80;
+    info->currmode = wpf_current_vmode();
     info->screenheight = wpf_state.height;
     info->screenwidth = wpf_state.width;
     info->curx = wpf_state.cursor_x;
@@ -822,6 +1232,23 @@ static void wpf_setcursortype(int type) {
     int prev_type = wpf_state.cursor_type;
     wpf_state.cursor_type = type;
     wpf_state.cursor_visible = (type != _NOCURSOR);
+
+    /* Match bitmap_setcursortype() scanline logic from bitmap_con.c:1525-1547 */
+    switch (type) {
+        case _NOCURSOR:
+            wpf_state.curs_start = 0xFF;
+            wpf_state.curs_end = 0;
+            break;
+        case _SOLIDCURSOR:
+            wpf_state.curs_start = 0;
+            wpf_state.curs_end = wpf_active_char_height() - 1;
+            break;
+        default: /* _NORMALCURSOR */
+            wpf_state.curs_start = wpf_state.default_curs_start;
+            wpf_state.curs_end = wpf_state.default_curs_end;
+            break;
+    }
+
     /* Mark dirty so the C# poll loop reads the new cursor type */
     wpf_state.dirty = 1;
     LeaveCriticalSection(&wpf_state.mutex);
@@ -832,8 +1259,9 @@ static void wpf_setcursortype(int type) {
         const char *names[] = {"NOCURSOR", "SOLIDCURSOR", "NORMALCURSOR"};
         const char *prev_name = (prev_type >= 0 && prev_type <= 2) ? names[prev_type] : "?";
         const char *new_name = (type >= 0 && type <= 2) ? names[type] : "?";
-        snprintf(msg, sizeof(msg), "wpf_setcursortype: %s(%d) -> %s(%d)\n",
-                 prev_name, prev_type, new_name, type);
+        snprintf(msg, sizeof(msg), "wpf_setcursortype: %s(%d) -> %s(%d) curs_start=%d curs_end=%d\n",
+                 prev_name, prev_type, new_name, type,
+                 wpf_state.curs_start, wpf_state.curs_end);
         OutputDebugStringA(msg);
     }
 }
@@ -893,7 +1321,13 @@ static void wpf_textmode(int mode) {
     switch (mode) {
         case C40:
         case BW40:
+        case C64_40X25:
+        case C128_40X25:
             new_width = 40;
+            new_height = 25;
+            break;
+        case C128_80X25:
+            new_width = 80;
             new_height = 25;
             break;
         case C80:
@@ -965,6 +1399,7 @@ static void wpf_textmode(int mode) {
 
     wpf_state.cursor_x = 1;
     wpf_state.cursor_y = 1;
+    wpf_apply_mode_cursor_locked();
     mark_screen_dirty();
 
     LeaveCriticalSection(&wpf_state.mutex);
@@ -1007,13 +1442,22 @@ static int wpf_movetext(int sx, int sy, int ex, int ey, int dx, int dy) {
     // Get source
     wpf_vmem_gettext(sx, sy, ex, ey, temp);
     // Put at destination
+    g_moving_text = 1;
     wpf_vmem_puttext(dx, dy, dx + width - 1, dy + height - 1, temp);
+    g_moving_text = 0;
 
     free(temp);
 
-    // Scroll the sixel pixel buffer when text is scrolled upward.
-    // Only shift pixels for full-width upward moves (the scroll case).
-    if (dy < sy && dx == sx &&
+    // Move the sixel pixel buffer in lock-step with the text.
+    // ⚠️ This used to run only for UPWARD moves (dy < sy), which covered scrolling
+    // and ESC[M delete-line but NOT ESC[L insert-line — cterm implements that as a
+    // DOWNWARD movetext, so the text slid down while the graphics stayed put. Both
+    // directions are handled now; the arithmetic below is already expressed in terms
+    // of sy/dy, so it works either way once the vacated rows are computed on the
+    // correct side of the block.
+    // Still restricted to FULL-WIDTH moves: a partial-width block move would need a
+    // per-row rectangular memmove, and cterm generates none on these paths.
+    if (dy != sy && dx == sx &&
         sx == 1 && ex >= wpf_state.width &&
         wpf_state.pixel_buffer != NULL && wpf_state.pixel_has_data) {
         EnterCriticalSection(&wpf_state.mutex);
@@ -1026,26 +1470,41 @@ static int wpf_movetext(int sx, int sy, int ex, int ey, int dx, int dy) {
         int dst_pixel_y = (dy - 1) * ch;   // destination pixel row
         int move_height = (ey - sy + 1) * ch; // pixel rows being moved
 
-        // Clamp to pixel buffer bounds
+        // Clamp to pixel buffer bounds — either end can run past it depending
+        // on which way the block is going.
         if (src_pixel_y + move_height > ph)
             move_height = ph - src_pixel_y;
+        if (dst_pixel_y + move_height > ph)
+            move_height = ph - dst_pixel_y;
 
-        if (move_height > 0 && src_pixel_y < ph && dst_pixel_y < ph) {
-            // Shift pixel rows upward
+        if (move_height > 0 && src_pixel_y >= 0 && dst_pixel_y >= 0 &&
+            src_pixel_y < ph && dst_pixel_y < ph) {
+            // Shift the pixel rows to match the text
             memmove(wpf_state.pixel_buffer + dst_pixel_y * pw,
                     wpf_state.pixel_buffer + src_pixel_y * pw,
                     (size_t)move_height * (size_t)pw * sizeof(uint32_t));
 
-            // Clear the vacated rows at the bottom
-            int clear_start = dst_pixel_y + move_height;
-            int clear_end = src_pixel_y + move_height;
+            // Clear the part of the SOURCE region the block no longer covers:
+            // the rows below it after moving up, above it after moving down.
+            int clear_start, clear_end;
+            if (dst_pixel_y < src_pixel_y) {          /* moved up */
+                clear_start = dst_pixel_y + move_height;
+                if (clear_start < src_pixel_y)
+                    clear_start = src_pixel_y;
+                clear_end = src_pixel_y + move_height;
+            } else {                                  /* moved down */
+                clear_start = src_pixel_y;
+                clear_end = dst_pixel_y;
+                if (clear_end > src_pixel_y + move_height)
+                    clear_end = src_pixel_y + move_height;
+            }
             if (clear_end > ph) clear_end = ph;
             if (clear_start < clear_end) {
                 memset(wpf_state.pixel_buffer + clear_start * pw,
                        0,
                        (size_t)(clear_end - clear_start) * (size_t)pw * sizeof(uint32_t));
             }
-            wpf_state.pixel_dirty = 1;
+            mark_all_pixels_dirty();
         }
         LeaveCriticalSection(&wpf_state.mutex);
     }
@@ -1109,7 +1568,7 @@ static void wpf_wscroll(void) {
                        (size_t)pw * (size_t)ph * sizeof(uint32_t));
                 wpf_state.pixel_has_data = 0;
             }
-            wpf_state.pixel_dirty = 1;
+            mark_all_pixels_dirty();
         }
         mark_screen_dirty();  // Scroll affects entire screen
     }
@@ -1277,15 +1736,59 @@ static void wpf_setname(const char *name) {
 
 static int wpf_setfont(int font, int force, int font_num) {
     LOGI("wpf_setfont: font=%d, force=%d, font_num=%d", font, force, font_num);
-    /* Update g_current_font_id so syncterm_get_font_bitmap returns the right font */
-    if (font_num == 0 && font >= 0 && font < 256) {
-        g_current_font_id = font;
+
+    if (font < 0 || font > 255)
+        return 0;
+
+    /* Validate that the requested font has bitmap data for the current height.
+     * If not and force is set, we allow it (cterm handles mode changes).
+     * If not and force is not set, reject. */
+    if (conio_fontdata[font].eight_by_sixteen == NULL &&
+        conio_fontdata[font].eight_by_fourteen == NULL &&
+        conio_fontdata[font].eight_by_eight == NULL) {
+        LOGI("wpf_setfont: font %d has no bitmap data, rejecting", font);
+        return 0;
     }
-    return 0;
+
+    /* Mirror SyncTERM bitmap_con.c font slot logic:
+     *   font_num 0 = set default font AND current_font[0] (primary)
+     *   font_num 1 = set current_font[0] (primary)
+     *   font_num 2-4 = set current_font[1-3] (alt attribute fonts)
+     */
+    switch (font_num) {
+        case 0:
+            wpf_default_font = font;
+            wpf_current_font[0] = font;
+            break;
+        case 1:
+            wpf_current_font[0] = font;
+            break;
+        case 2:
+        case 3:
+        case 4:
+            wpf_current_font[font_num - 1] = font;
+            break;
+        default:
+            return 0;
+    }
+
+    /* Update g_current_font_id whenever the primary font (slot 0) changes,
+     * so the C# poll loop detects BBS-driven font switches. */
+    if (font_num <= 1) {
+        g_current_font_id = font;
+        LOGI("wpf_setfont: primary font now %d (%s)", font,
+             conio_fontdata[font].desc ? conio_fontdata[font].desc : "(null)");
+    }
+
+    return 1;
 }
 
 static int wpf_getfont(int font_num) {
-    return 0;
+    if (font_num == 0)
+        return wpf_default_font;
+    if (font_num >= 1 && font_num <= 4)
+        return wpf_current_font[font_num - 1];
+    return -1;
 }
 
 static void wpf_setvideoflags(int flags) {
@@ -1298,8 +1801,14 @@ static int wpf_getvideoflags(void) {
 
 static int wpf_setpalette(uint32_t entry, uint16_t r, uint16_t g, uint16_t b) {
     if (entry >= 65536) return 0;
+    uint32_t rgb = ((uint32_t)(r >> 8) << 16) | ((uint32_t)(g >> 8) << 8) | (uint32_t)(b >> 8);
     EnterCriticalSection(&wpf_state.mutex);
-    wpf_state.palette[entry] = ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+    /* A palette-only change (OSC 4 animating a colour slot) rewrites no cells, so nothing else
+     * would mark the screen for a redraw. */
+    if (wpf_state.palette[entry] != rgb) {
+        wpf_state.palette[entry] = rgb;
+        mark_screen_dirty();
+    }
     LeaveCriticalSection(&wpf_state.mutex);
     return 1;
 }
@@ -1356,6 +1865,9 @@ int initciolib(int mode) {
     cio_textinfo.winbottom = 25;
     cio_textinfo.attribute = 7;
     cio_textinfo.normattr = 7;
+    /* Correct at init (we really are 80x25). This global is NOT kept in sync with the mode
+     * afterwards — everything that matters, cterm included, asks gettextinfo() instead, which
+     * computes the live mode via wpf_current_vmode(). Do not read currmode from here. */
     cio_textinfo.currmode = C80;
     cio_textinfo.screenheight = 25;
     cio_textinfo.screenwidth = 80;
@@ -1368,7 +1880,10 @@ int initciolib(int mode) {
     cio_api.mouse = 0;
     cio_api.options = CONIO_OPT_BRIGHT_BACKGROUND
                     | CONIO_OPT_PALETTE_SETTING
-                    | CONIO_OPT_LOADABLE_FONTS;
+                    | CONIO_OPT_LOADABLE_FONTS
+                    | CONIO_OPT_CUSTOM_CURSOR
+                    | CONIO_OPT_SET_PIXEL
+                    | CONIO_OPT_EXTENDED_PALETTE;
     cio_api.clreol = wpf_clreol;
     cio_api.puttext = wpf_puttext;
     cio_api.vmem_puttext = wpf_vmem_puttext;
@@ -1501,6 +2016,7 @@ int wpf_ciolib_resize(int width, int height) {
     // Adjust cursor if needed
     if (wpf_state.cursor_x > width) wpf_state.cursor_x = width;
     if (wpf_state.cursor_y > height) wpf_state.cursor_y = height;
+    wpf_apply_mode_cursor_locked();
 
     mark_screen_dirty();
 
@@ -1531,6 +2047,55 @@ void wpf_ciolib_cleanup(void) {
         wpf_state.pixel_dirty = 0;
         wpf_state.pixel_has_data = 0;
     }
+
+    // Reset all terminal state so next session starts clean
+    wpf_state.width = 80;
+    wpf_state.height = 25;
+    wpf_state.cursor_x = 1;
+    wpf_state.cursor_y = 1;
+    wpf_state.cursor_visible = 1;
+    wpf_state.cursor_type = _NORMALCURSOR;
+    wpf_state.current_attr = 7;
+    wpf_state.current_flags = 0;
+    wpf_state.fg_color = 7;
+    wpf_state.bg_color = 0;
+    wpf_state.dirty = 0;
+    wpf_state.dirty_min_x = 0;
+    wpf_state.dirty_max_x = 0;
+    wpf_state.dirty_min_y = 0;
+    wpf_state.dirty_max_y = 0;
+    wpf_state.char_pixel_height = 0;
+    wpf_state.vmode_override = -1;
+    wpf_state.curs_start = 14;
+    wpf_state.curs_end = 15;
+    wpf_state.curs_blinks = 1;
+    wpf_state.default_curs_start = 14;
+    wpf_state.default_curs_end = 15;
+
+    // Reset palette to default CGA colors
+    {
+        static const uint32_t default_palette[16] = {
+            0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
+            0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+            0x555555, 0x5555FF, 0x55FF55, 0x55FFFF,
+            0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF
+        };
+        memset(wpf_state.palette, 0, sizeof(wpf_state.palette));
+        memcpy(wpf_state.palette, default_palette, sizeof(default_palette));
+    }
+
+    // Reset video flags and global fg/bg
+    wpf_video_flags = 0;
+    ciolib_fg = 7;
+    ciolib_bg = 0;
+
+    // Reset font slot state
+    wpf_default_font = 0;
+    wpf_current_font[0] = 0;
+    wpf_current_font[1] = 0;
+    wpf_current_font[2] = 0;
+    wpf_current_font[3] = 0;
+
     LeaveCriticalSection(&wpf_state.mutex);
     DeleteCriticalSection(&wpf_state.mutex);
     if (input_mutex_initialized) {
@@ -1634,6 +2199,13 @@ void ciolib_setcursortype(int type) {
 void ciolib_clreol(void) {
     wpf_clreol();
 }
+/* Called by cterm's clear2bol() (ESC[1J / ESC[1K) — see wpf_clear_pixel_cells. */
+void ciolib_clear_pixel_rect(int sx, int sy, int ex, int ey) {
+    EnterCriticalSection(&wpf_state.mutex);
+    wpf_clear_pixel_cells(sx, sy, ex, ey);
+    LeaveCriticalSection(&wpf_state.mutex);
+}
+
 
 void ciolib_delline(void) {
     wpf_delline();
@@ -1740,6 +2312,9 @@ void ciolib_setcolour(uint32_t fg, uint32_t bg) {
     EnterCriticalSection(&wpf_state.mutex);
     wpf_state.fg_color = fg;
     wpf_state.bg_color = bg;
+    // Update global ciolib_fg/bg — used by cursor rendering (color_value(ciolib_fg))
+    ciolib_fg = fg;
+    ciolib_bg = bg;
     // Do NOT rebuild current_attr here.  cterm manages legacy_attr via
     // textattr() which is the authoritative source for the DOS attribute byte.
     // Rebuilding it from fg/bg corrupts legacy_attr when extended or RGB
@@ -1758,6 +2333,100 @@ void ciolib_setunderline(bool underline) {
 
 int ciolib_attrfont(uint8_t attr) {
     // Return font number for attribute - just return 0 for default
+    return 0;
+}
+
+// ============================================================================
+// Explicit video mode (Commodore / Atari emulation)
+// ============================================================================
+
+/* Load the 16-entry attribute palette that vparams declares for the active mode.
+   Only non-CGA palettes (C64, Atari, ...) are applied; ordinary text modes keep the
+   CGA colours the renderer has always used, so ANSI sessions are unaffected. */
+void wpf_ciolib_apply_mode_palette(void) {
+    static const uint32_t cga_palette[16] = {
+        0x000000, 0x0000AA, 0x00AA00, 0x00AAAA,
+        0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+        0x555555, 0x5555FF, 0x55FF55, 0x55FFFF,
+        0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF
+    };
+    int pal = -1;
+
+    if (wpf_state.vmode_override >= 0) {
+        for (size_t i = 0; i < NUMMODES; i++) {
+            if (vparams[i].mode == wpf_state.vmode_override) {
+                pal = vparams[i].palette;
+                break;
+            }
+        }
+    }
+
+    EnterCriticalSection(&wpf_state.mutex);
+    /* ⚠️ Uses the palette the SHARED source declares — currently the "pepto" C64 set.
+     *
+     * A Windows-local override to the older CTerm-derived set (still in vidmodes.c behind `#if 0`)
+     * was tried on 2026-09-03 and REVERTED the same day: it reads BRIGHTER, not dimmer, on a real
+     * board. Mean luminance says otherwise (126 pepto vs 120 CTerm), which is exactly why that
+     * metric is the wrong one here — the CTerm set is far more SATURATED (purple B41AE2 vs
+     * 8E3C97, cyan 30E6C6 vs 75CEC8, green 1FD21E vs 56AC4D) and chroma is what reads as glare.
+     * Do not "fix the brightness" by swapping palettes again without looking at a board first. */
+    if (pal == C64_PALETTE || pal == ATARI_PALETTE) {
+        for (int i = 0; i < 16; i++) {
+            uint32_t dac = palettes[pal][i];
+            if (dac < TOTAL_DAC_SIZE) {
+                wpf_state.palette[i] = ((uint32_t)dac_default[dac].red << 16)
+                                     | ((uint32_t)dac_default[dac].green << 8)
+                                     |  (uint32_t)dac_default[dac].blue;
+            }
+        }
+    } else {
+        memcpy(wpf_state.palette, cga_palette, sizeof(cga_palette));
+    }
+    wpf_state.dirty = 1;
+    LeaveCriticalSection(&wpf_state.mutex);
+}
+
+void wpf_ciolib_set_video_mode(int mode) {
+    wpf_state.vmode_override = mode;
+    wpf_ciolib_apply_mode_palette();
+    wpf_ciolib_apply_mode_cursor();
+    LOGI("Video mode override set to %d", mode);
+}
+
+int wpf_ciolib_get_video_mode(void) {
+    return wpf_state.vmode_override;
+}
+
+/**
+ * Does the active video mode treat attribute bit 7 as BACKGROUND BRIGHTNESS rather than BLINK?
+ *
+ * ⚠️ This is what stops the Commodore modes flickering. `set_bright_bg` in cterm.c deliberately
+ * sets attr bit 7 in any CIOLIB_VIDEO_BGBRIGHT mode to mean "background colour 8-15", and the C64
+ * and C128 modes are both BGBRIGHT|NOBLINK. A renderer that still reads bit 7 as the ANSI blink
+ * attribute therefore blinks every reverse-video cell on a PETSCII screen — which on a real board
+ * is most of the artwork.
+ */
+int wpf_ciolib_mode_no_blink(void) {
+    /* iCE colours: ESC[?33h sets CIOLIB_VIDEO_BGBRIGHT through setvideoflags in any mode, and then
+     * bit 7 is the bright background too, so those cells must not blink. */
+    if (wpf_video_flags & (CIOLIB_VIDEO_BGBRIGHT | CIOLIB_VIDEO_NOBLINK))
+        return 1;
+    int mode = wpf_current_vmode();
+    for (size_t i = 0; i < NUMMODES; i++) {
+        if (vparams[i].mode == mode)
+            return (vparams[i].flags & CIOLIB_VIDEO_NOBLINK) ? 1 : 0;
+    }
+    return 0;
+}
+
+/* Character cell height (pixels) the active explicit mode expects, or 0 when none. */
+int wpf_ciolib_get_mode_char_height(void) {
+    if (wpf_state.vmode_override < 0)
+        return 0;
+    for (size_t i = 0; i < NUMMODES; i++) {
+        if (vparams[i].mode == wpf_state.vmode_override)
+            return vparams[i].charheight;
+    }
     return 0;
 }
 

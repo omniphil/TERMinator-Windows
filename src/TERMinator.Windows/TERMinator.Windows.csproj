@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -12,11 +12,43 @@
     <Platforms>x64</Platforms>
     <Platform>x64</Platform>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <SelfContained>true</SelfContained>
+    <!-- Framework-dependent: requires the .NET 8 Desktop Runtime (x64) on the target
+         machine. Drops ~169 MB of bundled runtime + localized WPF resources. The
+         installer is responsible for chain-installing the runtime if absent. -->
+    <SelfContained>false</SelfContained>
+    <!-- Single-file bundles libvlc into the exe and self-extracts it FLAT, so LibVLCSharp's
+         probe of .\libvlc\win-x64\ finds no libvlc.dll or plugins\ and TAP+ video silently
+         fails. The loose output folder is the deliverable. Do not re-enable. -->
     <PublishSingleFile>false</PublishSingleFile>
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
     <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
+
+  <!-- ================================================================
+       Trimmed LibVLC payload — 42.3 MB instead of 100.9 MB.
+       Overrides VideoLAN.LibVLC.Windows' default "plugins\**" glob via its
+       supported VlcWindowsX64IncludeFiles extension point.
+       Verified against h264/mp4, h264/m4v, VP8/webm and VP9/webm playback.
+       Adding a new container or codec to AudioService.VideoExtensions may
+       require adding its demux/codec plugin here.
+       ================================================================ -->
+  <ItemGroup>
+    <VlcWindowsX64IncludeFiles Include="libvlc.dll;libvlccore.dll" />
+    <!-- whole categories: small, and the right one varies by GPU / audio device -->
+    <VlcWindowsX64IncludeFiles Include="plugins\audio_output\%2A%2A;plugins\audio_mixer\%2A%2A;plugins\audio_filter\%2A%2A" />
+    <VlcWindowsX64IncludeFiles Include="plugins\video_output\%2A%2A;plugins\video_chroma\%2A%2A;plugins\d3d11\%2A%2A;plugins\d3d9\%2A%2A" />
+    <VlcWindowsX64IncludeFiles Include="plugins\packetizer\%2A%2A;plugins\stream_filter\%2A%2A;plugins\logger\%2A%2A;plugins\spu\%2A%2A" />
+    <!-- codecs: avcodec covers most; vpx is required for VP9, the rest are dedicated audio decoders -->
+    <VlcWindowsX64IncludeFiles Include="plugins\codec\libavcodec_plugin.dll;plugins\codec\libd3d11va_plugin.dll;plugins\codec\libdxva2_plugin.dll" />
+    <VlcWindowsX64IncludeFiles Include="plugins\codec\libvpx_plugin.dll;plugins\codec\libopus_plugin.dll;plugins\codec\libvorbis_plugin.dll" />
+    <VlcWindowsX64IncludeFiles Include="plugins\codec\libflac_plugin.dll;plugins\codec\libmpg123_plugin.dll;plugins\codec\libtheora_plugin.dll" />
+    <!-- containers actually served by TAP+ -->
+    <VlcWindowsX64IncludeFiles Include="plugins\demux\libmp4_plugin.dll;plugins\demux\libmkv_plugin.dll;plugins\demux\libes_plugin.dll;plugins\demux\libsubtitle_plugin.dll" />
+    <!-- local files only: no network access, streaming output or service discovery -->
+    <VlcWindowsX64IncludeFiles Include="plugins\access\libfilesystem_plugin.dll" />
+    <VlcWindowsX64IncludeFiles Include="plugins\text_renderer\libfreetype_plugin.dll;plugins\meta_engine\libtaglib_plugin.dll" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.2.2" />
@@ -32,15 +64,41 @@
     <Resource Include="Assets\splash_screen.png" />
     <Resource Include="Assets\snapshots\*.png" />
     <Resource Include="app.ico" />
+    <!-- IBM Model M key clicks, cut from Wikimedia Commons recordings (CC0 / public domain); see KeyClickService -->
+    <Resource Include="Assets\Sounds\*.wav" />
+    <!-- About box music: "Elysium" by Jester of Sanity (Volker Tripp), ProTracker M.K. module; see AudioService.PlayAboutMusic -->
+    <Resource Include="Assets\Music\ELYSIUM.MOD" />
+    <!-- Compiled CRT pixel shader. The .ps is checked in so a normal build
+         needs no HLSL compiler; see Shaders/CrtEffect.fx for the source and
+         the fxc command line that regenerates it. -->
+    <Resource Include="Shaders\CrtEffect.ps" />
+    <None Include="Shaders\CrtEffect.fx" />
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Copy native DLLs to output -->
-    <None Include="..\..\native\build\Release\syncterm-native.dll" CopyToOutputDirectory="PreserveNewest" Link="syncterm-native.dll" Condition="Exists('..\..\native\build\Release\syncterm-native.dll')" />
-    <None Include="..\..\native\build\Debug\syncterm-native.dll" CopyToOutputDirectory="PreserveNewest" Link="syncterm-native.dll" Condition="!Exists('..\..\native\build\Release\syncterm-native.dll') And Exists('..\..\native\build\Debug\syncterm-native.dll')" />
+    <!-- Copy native DLLs to output and publish -->
+    <Content Include="..\..\native\build\Release\syncterm-native.dll" CopyToOutputDirectory="PreserveNewest" Link="syncterm-native.dll" Condition="Exists('..\..\native\build\Release\syncterm-native.dll')" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\native\build\Debug\syncterm-native.dll" CopyToOutputDirectory="PreserveNewest" Link="syncterm-native.dll" Condition="!Exists('..\..\native\build\Release\syncterm-native.dll') And Exists('..\..\native\build\Debug\syncterm-native.dll')" CopyToPublishDirectory="PreserveNewest" />
     <!-- Cryptlib DLL (SSH/TLS support) -->
-    <None Include="..\..\native\cl64.dll" CopyToOutputDirectory="PreserveNewest" Link="cl64.dll" Condition="Exists('..\..\native\cl64.dll')" />
-    <None Include="..\..\TERMinator\3rdp\src\cl\cl64.dll" CopyToOutputDirectory="PreserveNewest" Link="cl64.dll" Condition="!Exists('..\..\native\cl64.dll') And Exists('..\..\TERMinator\3rdp\src\cl\cl64.dll')" />
+    <Content Include="..\..\..\TERMinator\3rdp\src\cl\cl64.dll" CopyToOutputDirectory="Always" Link="cl64.dll" Condition="Exists('..\..\..\TERMinator\3rdp\src\cl\cl64.dll')" CopyToPublishDirectory="Always" />
+    <Content Include="..\..\native\cl64.dll" CopyToOutputDirectory="Always" Link="cl64.dll" Condition="!Exists('..\..\..\TERMinator\3rdp\src\cl\cl64.dll') And Exists('..\..\native\cl64.dll')" CopyToPublishDirectory="Always" />
+    <!-- libsndfile 1.2.2 (LGPL 2.1, official win64 build, Vorbis/FLAC/Opus/MPEG built in): TAP+ OGG decoding and the
+         fallback when Media Foundation can't open a file; see Services/SndFileReader.cs and native/sndfile/README.txt -->
+    <Content Include="..\..\native\sndfile\sndfile.dll" CopyToOutputDirectory="PreserveNewest" Link="sndfile.dll" Condition="Exists('..\..\native\sndfile\sndfile.dll')" CopyToPublishDirectory="PreserveNewest" />
+    <!-- libjxl 0.12.0 and its runtime (MSYS2 UCRT64 build) for SyncTERM JPEG XL frames, loaded by native/apc_image.c
+         from a jxl\ subfolder so the generic GCC runtime DLL names stay out of the app folder; native/jxl/README.txt -->
+    <Content Include="..\..\native\jxl\bin\*.dll" LinkBase="jxl" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\native\jxl\licenses\**\*" LinkBase="jxl\licenses" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\native\sndfile\COPYING" Link="sndfile-COPYING.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- TRACE: gamesandbox.exe runs a door's WebAssembly module in its sandbox, with Wasmtime's runtime beside it.
+         It must ship with the app: the app and the engine speak the same contract version (trace/include). -->
+    <Content Include="..\..\trace\bin\gamesandbox.exe" LinkBase="trace" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('..\..\trace\bin\gamesandbox.exe')" />
+    <Content Include="..\..\trace\bin\wasmtime.dll" LinkBase="trace" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('..\..\trace\bin\wasmtime.dll')" />
+    <!-- The GPU for modules (gpu.c): delay-loaded, so TERMinator still runs without it; modules then draw on the CPU -->
+    <Content Include="..\..\trace\bin\wgpu_native.dll" LinkBase="trace" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('..\..\trace\bin\wgpu_native.dll')" />
+    <!-- DXC for D3D12 (trace\third_party\dxc-1.8.2502, copied by build_gamesandbox.bat): gpu.c compiles shaders with it when it's beside gamesandbox.exe, which 16-bit floats in shaders need -->
+    <Content Include="..\..\trace\bin\dxcompiler.dll" LinkBase="trace" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('..\..\trace\bin\dxcompiler.dll')" />
+    <Content Include="..\..\trace\bin\dxil.dll" LinkBase="trace" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('..\..\trace\bin\dxil.dll')" />
   </ItemGroup>
 
 </Project>

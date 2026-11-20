@@ -8,7 +8,8 @@ using TERMinator.Windows.Models;
 namespace TERMinator.Windows.Services;
 
 /// <summary>
-/// Handles audio playback: bell sounds, MP3/WAV via NAudio, MOD/tracker via native libxmp.
+/// Handles audio playback: bell sounds, MP3/WAV via NAudio (Media Foundation), OGG via libsndfile, MOD/tracker via
+/// native libxmp, all mixed into one WASAPI output (<see cref="AudioOutput.Music"/>).
 /// Full OSC 800 Terminal Audio Protocol (TAP) support including remote downloading,
 /// caching, pause, resume, fade, and cache management.
 /// Supports 4 audio channels (0-3). Channel 0 supports all formats and feeds the visualizer.
@@ -20,7 +21,7 @@ public class AudioService : IDisposable
     private const int MaxUrlLength = 2048;
     private const int MaxFilenameLength = 128;
     private const long MaxFileSize = 50L * 1024 * 1024; // 50MB per file (video/image support)
-    private const int DefaultCacheLimitMb = 100;
+    private const int DefaultCacheLimitMb = 250;
     private const int DownloadTimeoutMs = 15000;
     private const float MasterGain = 0.85f;
     private const int ChannelCount = 4;
@@ -35,6 +36,8 @@ public class AudioService : IDisposable
         [".mp4", ".m4v", ".webm"];
     private static readonly HashSet<string> ImageExtensions =
         [".jpg", ".jpeg", ".png", ".gif", ".webp"];
+    // Decoded by libsndfile first and Media Foundation second; other audio extensions are the other way round
+    private static readonly HashSet<string> SndFileFirstExtensions = [".ogg"];
     private static readonly Regex FilenameRegex = new(@"^[a-zA-Z0-9._\- ]+$");
 
     private readonly string _cacheDir;
@@ -233,6 +236,8 @@ public class AudioService : IDisposable
         if (File.Exists(targetFile))
         {
             Debug.WriteLine($"AudioService: File already cached: {safeFilename}");
+            // Check for newer version in background (conditional GET)
+            _ = Task.Run(async () => await CheckForNewerVersion(url, targetFile, safeFilename));
             return;
         }
 
@@ -288,6 +293,77 @@ public class AudioService : IDisposable
                 Debug.WriteLine($"AudioService: Download error for {url}: {ex.Message}");
             }
         });
+    }
+
+    /// <summary>
+    /// Checks if the server has a newer version of a cached file using conditional HTTP GET.
+    /// Uses If-Modified-Since header — server returns 304 if unchanged, 200 if newer.
+    /// </summary>
+    private async Task CheckForNewerVersion(string url, string targetFile, string safeFilename)
+    {
+        try
+        {
+            var lastModified = File.GetLastWriteTimeUtc(targetFile);
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.IfModifiedSince = new DateTimeOffset(lastModified);
+
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+
+            if (response.StatusCode == System.Net.HttpStatusCode.NotModified)
+            {
+                Debug.WriteLine($"AudioService: Cache up-to-date: {safeFilename}");
+                return;
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                Debug.WriteLine($"AudioService: Freshness check failed: HTTP {response.StatusCode} for {safeFilename}");
+                return;
+            }
+
+            var contentLength = response.Content.Headers.ContentLength;
+            if (contentLength > MaxFileSize)
+            {
+                Debug.WriteLine($"AudioService: Updated file too large: {contentLength} bytes");
+                return;
+            }
+
+            // Server has a newer version — download it
+            Debug.WriteLine($"AudioService: Updating cached file: {safeFilename}");
+            var tempFile = Path.Combine(_cacheDir, safeFilename + ".tmp");
+            long totalBytes = 0;
+
+            await using (var stream = await response.Content.ReadAsStreamAsync())
+            await using (var fileStream = new FileStream(tempFile, FileMode.Create, FileAccess.Write))
+            {
+                var buffer = new byte[8192];
+                int bytesRead;
+                while ((bytesRead = await stream.ReadAsync(buffer)) > 0)
+                {
+                    totalBytes += bytesRead;
+                    if (totalBytes > MaxFileSize)
+                    {
+                        Debug.WriteLine("AudioService: Update exceeded size limit, aborting");
+                        fileStream.Close();
+                        File.Delete(tempFile);
+                        return;
+                    }
+                    await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead));
+                }
+            }
+
+            File.Move(tempFile, targetFile, overwrite: true);
+            Debug.WriteLine($"AudioService: Updated: {safeFilename} ({totalBytes} bytes)");
+        }
+        catch (TaskCanceledException)
+        {
+            // Timeout — not critical, cached version still works
+            Debug.WriteLine($"AudioService: Freshness check timed out for {safeFilename}");
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"AudioService: Freshness check error for {safeFilename}: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -412,6 +488,7 @@ public class AudioService : IDisposable
 
     private void PlayMod(string filePath, bool loop)
     {
+        StopAboutMusic(); // one native libxmp player: a BBS tune takes it over from the About box
         var ch = _channels[0];
         Debug.WriteLine($"AudioService: Playing MOD on ch0: {filePath} (volume={ch.Volume})");
         if (NativeBridge.syncterm_mod_load(filePath) != 1)
@@ -422,28 +499,9 @@ public class AudioService : IDisposable
 
         NativeBridge.syncterm_mod_set_volume(ToAmplitude(ch.Volume));
 
-        ch.ModProvider = new ModPlayerProvider(AudioAnalyzer);
-        ch.WaveOut = new WaveOutEvent
-        {
-            DesiredLatency = 500,   // 500ms total buffer (default 300)
-            NumberOfBuffers = 3     // 3 buffers for smoother playback
-        };
-        ch.WaveOut.Init(ch.ModProvider);
-        ch.WaveOut.Volume = Math.Clamp(ch.Volume, 0f, 1f);
-        ch.WaveOut.PlaybackStopped += (sender, args) =>
-        {
-            ch.ModProvider = null;
-            NativeBridge.syncterm_mod_stop();
-            AudioAnalyzer.Reset();
-            ch.Playing = false;
-            ch.CurrentFilename = null;
-
-            // Auto-advance: only if playback ended naturally
-            if (ch.WaveOut == sender)
-                PlayNextFromQueue(0);
-        };
-        ch.WaveOut.Play();
-        Debug.WriteLine($"AudioService: MOD playback started, WaveOut state={ch.WaveOut.PlaybackState}, Volume={ch.WaveOut.Volume}");
+        ch.IsTracker = true;
+        StartSource(0, new ModPlayerProvider { Looping = loop });
+        Debug.WriteLine("AudioService: MOD playback started");
     }
 
     private void PlayNAudio(string filePath, bool loop, int channel)
@@ -451,46 +509,92 @@ public class AudioService : IDisposable
         var ch = _channels[channel];
         try
         {
-            Debug.WriteLine($"AudioService: Playing NAudio on ch{channel}: {filePath} (volume={ch.Volume}, loop={loop})");
-            ch.AudioReader = new AudioFileReader(filePath)
-            {
-                Volume = ToAmplitude(ch.Volume)
-            };
-            ch.WaveOut = new WaveOutEvent();
-
-            IWaveProvider source = loop ? new LoopStream(ch.AudioReader) : ch.AudioReader;
-
-            // Only channel 0 feeds the audio analyzer for the visualizer
-            if (channel == 0)
-                ch.WaveOut.Init(new AnalyzingProvider(source, AudioAnalyzer));
-            else
-                ch.WaveOut.Init(source);
-
-            // Set WaveOutEvent.Volume AFTER Init() -- device handle must exist first
-            ch.WaveOut.Volume = Math.Clamp(ch.Volume, 0f, 1f);
-
-            ch.WaveOut.PlaybackStopped += (sender, args) =>
-            {
-                if (args.Exception != null)
-                    Debug.WriteLine($"AudioService: ch{channel} playback error: {args.Exception.Message}");
-                ch.AudioReader?.Dispose();
-                ch.AudioReader = null;
-                ch.Playing = false;
-                ch.CurrentFilename = null;
-
-                // Auto-advance: only if playback ended naturally (WaveOut still points to us)
-                if (ch.WaveOut == sender)
-                    PlayNextFromQueue(channel);
-            };
-            ch.WaveOut.Play();
-            Debug.WriteLine($"AudioService: NAudio ch{channel} playback started, WaveOut state={ch.WaveOut.PlaybackState}, Volume={ch.WaveOut.Volume}");
+            Debug.WriteLine($"AudioService: Playing audio on ch{channel}: {filePath} (volume={ch.Volume}, loop={loop})");
+            ch.Reader = OpenTrack(filePath);
+            ISampleProvider source = loop ? new LoopingTrack(ch.Reader) : ch.Reader;
+            StartSource(channel, AudioOutput.Conform(source));
+            Debug.WriteLine($"AudioService: ch{channel} playback started ({ch.Reader.GetType().Name}, {ch.Reader.WaveFormat})");
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"AudioService: NAudio ch{channel} play error: {ex.Message}");
-            ch.AudioReader?.Dispose();
-            ch.AudioReader = null;
+            Debug.WriteLine($"AudioService: ch{channel} play error: {ex.Message}");
+            ch.Source = null;
+            ch.Reader?.Dispose();
+            ch.Reader = null;
         }
+    }
+
+    /// <summary>
+    /// Opens a file with Media Foundation (AudioFileReader, the decoder TAP+ has always used) or libsndfile, whichever
+    /// comes first for its extension, and tries the other if that fails. OGG goes to libsndfile first; MP3/WAV stay on
+    /// Media Foundation and only reach libsndfile when it can't open them (e.g. Windows N without the Media Feature Pack).
+    /// </summary>
+    private static ITrackReader OpenTrack(string filePath)
+    {
+        bool sndFileFirst = SndFileFirstExtensions.Contains(Path.GetExtension(filePath).ToLowerInvariant());
+        var decoders = sndFileFirst
+            ? new Func<ITrackReader>[] { () => new SndFileReader(filePath), () => new MediaTrackReader(filePath) }
+            : new Func<ITrackReader>[] { () => new MediaTrackReader(filePath), () => new SndFileReader(filePath) };
+
+        Exception? failure = null;
+        foreach (var open in decoders)
+        {
+            try
+            {
+                return open();
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"AudioService: decoder failed for {Path.GetFileName(filePath)}: {ex.Message}");
+                failure ??= ex;
+            }
+        }
+        throw failure!;
+    }
+
+    /// <summary>Puts a channel's sound into the mixer. It takes itself out when the source runs dry (OnSourceEnded).</summary>
+    private void StartSource(int channel, ISampleProvider source)
+    {
+        var ch = _channels[channel];
+        var src = new ChannelSource(source, channel == 0 ? AudioAnalyzer : null, s => OnSourceEnded(channel, s))
+        {
+            Volume = ToAmplitude(ch.Volume)
+        };
+        ch.Source = src;
+        AudioOutput.Music.Add(src);
+    }
+
+    /// <summary>
+    /// A channel's sound played to the end (called from the audio thread). Acts only if it is still the channel's
+    /// current sound; otherwise a stop or a newer play has already cleaned up.
+    /// </summary>
+    private void OnSourceEnded(int channel, ChannelSource src)
+    {
+        RunOnUi(() =>
+        {
+            var ch = _channels[channel];
+            if (ch.Source != src) return;
+            AudioOutput.Music.Remove(src);
+            ch.Source = null;
+            ch.Reader?.Dispose();
+            ch.Reader = null;
+            if (ch.IsTracker)
+            {
+                ch.IsTracker = false;
+                NativeBridge.syncterm_mod_stop();
+                AudioAnalyzer.Reset();
+            }
+            ch.Playing = false;
+            ch.CurrentFilename = null;
+
+            // Auto-advance: playback ended naturally
+            PlayNextFromQueue(channel);
+        });
+    }
+
+    private static void RunOnUi(Action action)
+    {
+        System.Windows.Application.Current?.Dispatcher.BeginInvoke(action);
     }
 
     public void Stop() => StopAll();
@@ -524,19 +628,22 @@ public class AudioService : IDisposable
     {
         var ch = _channels[channel];
 
-        // Null WaveOut BEFORE stopping so PlaybackStopped handler
-        // won't trigger auto-advance on manual stop
-        var wo = ch.WaveOut;
-        ch.WaveOut = null;
-        try { wo?.Stop(); } catch { /* ignore */ }
-        try { wo?.Dispose(); } catch { /* ignore */ }
+        // Detach before freeing anything: it waits out a Read in progress and blocks later ones, and a detached
+        // source never reports an end, so a manual stop doesn't auto-advance
+        var src = ch.Source;
+        ch.Source = null;
+        if (src != null)
+        {
+            src.Detach();
+            AudioOutput.Music.Remove(src);
+        }
 
-        ch.AudioReader?.Dispose();
-        ch.AudioReader = null;
+        ch.Reader?.Dispose();
+        ch.Reader = null;
 
         if (channel == 0)
         {
-            ch.ModProvider = null;
+            ch.IsTracker = false;
             NativeBridge.syncterm_mod_stop();
             AudioAnalyzer.Reset();
         }
@@ -584,7 +691,8 @@ public class AudioService : IDisposable
         if (!ch.Playing || ch.IsPaused) return;
         try
         {
-            ch.WaveOut?.Pause();
+            if (ch.Source != null)
+                ch.Source.Paused = true;
             ch.IsPaused = true;
         }
         catch (Exception ex)
@@ -599,7 +707,8 @@ public class AudioService : IDisposable
         if (!ch.IsPaused) return;
         try
         {
-            ch.WaveOut?.Play();
+            if (ch.Source != null)
+                ch.Source.Paused = false;
             ch.IsPaused = false;
         }
         catch (Exception ex)
@@ -617,16 +726,20 @@ public class AudioService : IDisposable
         var ch = _channels[channel];
         try
         {
-            if (ch.AudioReader != null && ch.WaveOut != null)
+            var reader = ch.Reader;
+            var src = ch.Source;
+            if (reader != null && src != null)
             {
-                // Pause to flush internal buffers and avoid racing with Read()
-                ch.WaveOut.Pause();
-                var target = TimeSpan.FromMilliseconds(pos);
-                if (target > ch.AudioReader.TotalTime)
-                    target = ch.AudioReader.TotalTime;
-                ch.AudioReader.CurrentTime = target;
-                ch.WaveOut.Play();
-                Debug.WriteLine($"AudioService: ch{channel} NAudio seek to {pos}ms");
+                // Under the source's lock so the move can't land mid-Read, or after a stop has freed the reader
+                lock (src.SyncRoot)
+                {
+                    if (src.IsDetached) return;
+                    var target = TimeSpan.FromMilliseconds(pos);
+                    if (target > reader.TotalTime)
+                        target = reader.TotalTime;
+                    reader.CurrentTime = target;
+                }
+                Debug.WriteLine($"AudioService: ch{channel} seek to {pos}ms");
             }
             else if (channel == 0 && NativeBridge.syncterm_mod_is_playing() != 0)
             {
@@ -655,10 +768,9 @@ public class AudioService : IDisposable
         float amplitude = ToAmplitude(ch.Volume);
         try
         {
-            if (ch.AudioReader != null)
-                ch.AudioReader.Volume = amplitude;
-            if (ch.WaveOut != null)
-                ch.WaveOut.Volume = Math.Clamp(ch.Volume, 0f, 1f);
+            // Per-stream software volume, applied to the samples on their way into the mixer
+            if (ch.Source != null)
+                ch.Source.Volume = amplitude;
             if (channel == 0)
                 NativeBridge.syncterm_mod_set_volume(amplitude);
         }
@@ -671,7 +783,7 @@ public class AudioService : IDisposable
     /// <summary>
     /// Convert linear 0..1 to output amplitude, applying master gain cap.
     /// </summary>
-    private static float ToAmplitude(float linear)
+    internal static float ToAmplitude(float linear)
     {
         if (linear <= 0f) return 0f;
         return Math.Min(linear * MasterGain, 1f);
@@ -712,6 +824,151 @@ public class AudioService : IDisposable
             if (targetVol <= 0f)
                 StopChannel(channel);
         }, ct);
+    }
+
+    // ================================================================
+    // About box music
+    // ================================================================
+
+    private const string AboutMusicResource = "pack://application:,,,/Assets/Music/ELYSIUM.MOD";
+    private const float AboutMusicGain = 0.4f; // 60% quieter than a BBS tune at the same setting
+
+    private ChannelSource? _aboutSource;
+
+    /// <summary>
+    /// Play the About box's module (Elysium by Jester of Sanity) once through, no looping.
+    /// Skipped while a BBS tracker tune is playing on ch0 -- libxmp is a single native player, so loading
+    /// this would cut the BBS off.
+    /// </summary>
+    public void PlayAboutMusic()
+    {
+        StopAboutMusic();
+        if (_channels[0].IsTracker) return;
+
+        try
+        {
+            // libxmp loads from a path, so the embedded module is written out once next to the settings
+            string path = Path.Combine(AppSettings.GetAppDataDir(), "about_music.mod");
+            var res = System.Windows.Application.GetResourceStream(new Uri(AboutMusicResource));
+            if (res == null) return;
+            using (res.Stream)
+            {
+                if (!File.Exists(path) || new FileInfo(path).Length != res.Stream.Length)
+                {
+                    using var fs = File.Create(path);
+                    res.Stream.CopyTo(fs);
+                }
+            }
+
+            if (NativeBridge.syncterm_mod_load(path) != 1)
+            {
+                Debug.WriteLine("AudioService: About music load failed");
+                return;
+            }
+
+            // Same volume path as a BBS tune (PlayMod), then AboutMusicGain on the samples
+            float amp = ToAmplitude(_settingsService.Settings.ModPlayerVolume);
+            NativeBridge.syncterm_mod_set_volume(amp);
+
+            var src = new ChannelSource(new ModPlayerProvider { Looping = false }, null, OnAboutMusicEnded)
+            {
+                Volume = amp * AboutMusicGain
+            };
+            _aboutSource = src;
+            AudioOutput.Music.Add(src);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"AudioService: About music error: {ex.Message}");
+            StopAboutMusic();
+        }
+    }
+
+    /// <summary>Stop the About music at once (the box closed, or a BBS tune needs the player).</summary>
+    public void StopAboutMusic()
+    {
+        var src = _aboutSource;
+        if (src == null) return;
+        // Clear first so the end callback leaves the native player alone; Detach waits out a render in progress
+        _aboutSource = null;
+        src.Detach();
+        AudioOutput.Music.Remove(src);
+        if (!_channels[0].IsTracker)
+            NativeBridge.syncterm_mod_stop();
+    }
+
+    private void OnAboutMusicEnded(ChannelSource src)
+    {
+        RunOnUi(() =>
+        {
+            // Song ended on its own; a manual stop has already cleared the field
+            if (_aboutSource != src) return;
+            _aboutSource = null;
+            AudioOutput.Music.Remove(src);
+            if (!_channels[0].IsTracker)
+                NativeBridge.syncterm_mod_stop();
+        });
+    }
+
+    // ================================================================
+    // SyncTERM audio APC
+    // ================================================================
+
+    // SyncTERM:A audio (doors like SyncDoom) is decoded, scheduled and mixed natively (native/apc_audio.c,
+    // apc_mixer.c); this only carries that mix into the music output. It never touches the TAP+ channels.
+    private SyncTermAudioSource? _syncTermAudio;
+
+    /// <summary>
+    /// Call before each connect: applies the soundtrack setting natively (while off, doors are told there is
+    /// no audio) and hooks the native mix into the music output the first time it's on.
+    /// </summary>
+    public void PrepareSyncTermAudio()
+    {
+        bool enabled = _settingsService.Settings.SoundtrackEnabled;
+        try
+        {
+            NativeBridge.syncterm_set_apc_audio_enabled(enabled ? 1 : 0);
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+        {
+            return;
+        }
+        if (enabled && _syncTermAudio == null)
+        {
+            _syncTermAudio = new SyncTermAudioSource(_settingsService);
+            AudioOutput.Music.Add(_syncTermAudio);
+        }
+    }
+
+    /// <summary>The native SyncTERM mix (S16 stereo 44.1 kHz) at the soundtrack volume.</summary>
+    private sealed class SyncTermAudioSource(SettingsService settings) : ISampleProvider
+    {
+        private short[] _pcm = [];
+
+        public WaveFormat WaveFormat => AudioOutput.Format;
+
+        public int Read(float[] buffer, int offset, int count)
+        {
+            int samples = count / 2 * 2;
+            if (_pcm.Length < samples)
+                _pcm = new short[samples];
+
+            // Pulled even when silent, so native channels drain and Update notifications still fire
+            int audible = NativeBridge.syncterm_apc_audio_pull(_pcm, samples / 2);
+            var s = settings.Settings;
+            float gain = s.SoundtrackEnabled ? ToAmplitude(s.ModPlayerVolume) : 0f;
+            if (audible <= 0 || gain <= 0f)
+            {
+                Array.Clear(buffer, offset, samples);
+            }
+            else
+            {
+                float scale = gain / 32768f;
+                for (int i = 0; i < samples; i++)
+                    buffer[offset + i] = _pcm[i] * scale;
+            }
+            return samples; // always full: a permanent mixer input
+        }
     }
 
     // ================================================================
@@ -835,6 +1092,7 @@ public class AudioService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        StopAboutMusic();
         for (int i = 0; i < ChannelCount; i++)
         {
             _channels[i].FadeCts?.Cancel();
@@ -854,9 +1112,9 @@ public class AudioService : IDisposable
     /// </summary>
     private class AudioChannel
     {
-        public WaveOutEvent? WaveOut;
-        public AudioFileReader? AudioReader;
-        public ModPlayerProvider? ModProvider;
+        public ChannelSource? Source;   // what this channel has in the mixer
+        public ITrackReader? Reader;    // the decoded file behind Source (none for tracker tunes)
+        public bool IsTracker;          // Source is rendering the native libxmp player
         public CancellationTokenSource? FadeCts;
         public float Volume = 1.0f;
         public bool Playing;
@@ -870,126 +1128,159 @@ public class AudioService : IDisposable
     }
 
     /// <summary>
-    /// NAudio wave provider that reads PCM from native libxmp.
-    /// Feeds audio analyzer with PCM data for visualizer.
+    /// One playing sound as a mixer input: applies the channel volume, feeds the visualizer (ch0 only), plays silence
+    /// while paused, and reports the end of its source once. Read runs under <see cref="SyncRoot"/>, so
+    /// <see cref="Detach"/> returns only after any Read in progress, and nothing reads the source after that.
     /// </summary>
-    private class ModPlayerProvider(AudioAnalyzer? analyzer) : IWaveProvider
+    private sealed class ChannelSource(ISampleProvider source, AudioAnalyzer? analyzer, Action<ChannelSource> ended)
+        : ISampleProvider
     {
-        public WaveFormat WaveFormat { get; } = new(44100, 16, 2);
+        private short[] _capture = [];
+        private bool _detached;
+
+        public WaveFormat WaveFormat => AudioOutput.Format;
+        public object SyncRoot { get; } = new();
+
+        /// <summary>Software volume multiplier (0.0 - 1.0) on the samples.</summary>
+        public float Volume { get; set; } = 1.0f;
+
+        public volatile bool Paused;
+
+        public bool IsDetached
+        {
+            get { lock (SyncRoot) return _detached; }
+        }
+
+        public void Detach()
+        {
+            lock (SyncRoot) _detached = true;
+        }
+
+        public int Read(float[] buffer, int offset, int count)
+        {
+            int total = 0;
+            bool endedNow = false;
+            lock (SyncRoot)
+            {
+                if (_detached) return 0;
+                if (Paused)
+                {
+                    Array.Clear(buffer, offset, count);
+                    return count;
+                }
+
+                // Fill the whole request: the mixer drops an input the first time it comes up short
+                while (total < count)
+                {
+                    int read = source.Read(buffer, offset + total, count - total);
+                    if (read <= 0) break;
+                    total += read;
+                }
+
+                float vol = Volume;
+                if (vol != 1.0f)
+                {
+                    for (int i = 0; i < total; i++)
+                        buffer[offset + i] *= vol;
+                }
+
+                if (analyzer != null && total >= 2)
+                    FeedAnalyzer(buffer, offset, total / 2);
+
+                if (total < count)
+                {
+                    _detached = true;
+                    endedNow = true;
+                }
+            }
+            if (endedNow)
+                ended(this);
+            return total;
+        }
+
+        private void FeedAnalyzer(float[] buffer, int offset, int frames)
+        {
+            int samples = frames * 2;
+            if (_capture.Length < samples)
+                _capture = new short[samples];
+            for (int i = 0; i < samples; i++)
+                _capture[i] = (short)Math.Clamp(buffer[offset + i] * 32767f, short.MinValue, short.MaxValue);
+            analyzer!.FeedPcm(_capture, frames);
+        }
+    }
+
+    /// <summary>
+    /// Renders the native libxmp player as float samples. libxmp's output is already 44.1 kHz stereo, the mixer format.
+    /// </summary>
+    private sealed class ModPlayerProvider : ISampleProvider
+    {
+        public WaveFormat WaveFormat => AudioOutput.Format;
+
+        /// <summary>
+        /// Whether to loop the module when it reaches the end.
+        /// </summary>
+        public bool Looping { get; init; }
 
         // 500ms buffer at 44100Hz stereo (22050 frames * 2 channels)
         private readonly short[] _pcmBuffer = new short[22050 * 2];
 
-        public int Read(byte[] buffer, int offset, int count)
+        public int Read(float[] buffer, int offset, int count)
         {
-            int totalBytesWritten = 0;
+            int written = 0;
+            bool restarted = false;
 
-            while (totalBytesWritten < count)
+            while (true)
             {
-                int remaining = count - totalBytesWritten;
-                int framesNeeded = remaining / 4;
-                int framesToRead = Math.Min(framesNeeded, _pcmBuffer.Length / 2);
+                int framesToRead = Math.Min((count - written) / 2, _pcmBuffer.Length / 2);
+                if (framesToRead <= 0) break;
 
                 int framesRead = NativeBridge.syncterm_mod_get_pcm(_pcmBuffer, framesToRead);
                 if (framesRead <= 0)
                 {
-                    // Module ended or error -- fill remainder with silence and signal end
-                    if (totalBytesWritten == 0)
-                        return 0; // True end of stream
-                    Array.Clear(buffer, offset + totalBytesWritten, remaining);
-                    return count;
+                    // A module that still renders nothing straight after a restart is over, looping or not
+                    if (Looping && !restarted)
+                    {
+                        NativeBridge.syncterm_mod_restart();
+                        restarted = true;
+                        continue;
+                    }
+                    break;
                 }
+                restarted = false;
 
-                // Feed audio analyzer for visualizer
-                analyzer?.FeedPcm(_pcmBuffer, framesRead);
-
-                int bytesToCopy = framesRead * 4;
-                Buffer.BlockCopy(_pcmBuffer, 0, buffer, offset + totalBytesWritten, bytesToCopy);
-                totalBytesWritten += bytesToCopy;
+                int samples = framesRead * 2;
+                for (int i = 0; i < samples; i++)
+                    buffer[offset + written + i] = _pcmBuffer[i] / 32768f;
+                written += samples;
             }
 
-            return totalBytesWritten;
+            return written;
         }
     }
 
     /// <summary>
-    /// Wraps an IWaveProvider to capture PCM data for the audio analyzer.
-    /// Handles IEEE Float 32-bit (NAudio's AudioFileReader output format).
+    /// Wraps a track to loop playback indefinitely.
     /// </summary>
-    private class AnalyzingProvider(IWaveProvider source, AudioAnalyzer? analyzer) : IWaveProvider
+    private sealed class LoopingTrack(ITrackReader source) : ISampleProvider
     {
-        private short[] _captureBuf = new short[22050 * 2];
-
         public WaveFormat WaveFormat => source.WaveFormat;
 
-        public int Read(byte[] buffer, int offset, int count)
-        {
-            int read = source.Read(buffer, offset, count);
-            if (read > 0 && analyzer != null && source.WaveFormat.BitsPerSample == 32)
-            {
-                int channels = source.WaveFormat.Channels;
-                int floatSamples = read / 4;
-                int frames = floatSamples / Math.Max(channels, 1);
-                if (frames > 0)
-                {
-                    int stereoSamples = frames * 2;
-                    if (_captureBuf.Length < stereoSamples)
-                        _captureBuf = new short[stereoSamples];
-
-                    if (channels >= 2)
-                    {
-                        // Stereo or more -- take first two channels
-                        for (int f = 0; f < frames; f++)
-                        {
-                            int srcIdx = f * channels;
-                            float left = BitConverter.ToSingle(buffer, offset + srcIdx * 4);
-                            float right = BitConverter.ToSingle(buffer, offset + (srcIdx + 1) * 4);
-                            _captureBuf[f * 2] = (short)Math.Clamp(left * 32767f, short.MinValue, short.MaxValue);
-                            _captureBuf[f * 2 + 1] = (short)Math.Clamp(right * 32767f, short.MinValue, short.MaxValue);
-                        }
-                    }
-                    else
-                    {
-                        // Mono -- duplicate to stereo
-                        for (int f = 0; f < frames; f++)
-                        {
-                            float sample = BitConverter.ToSingle(buffer, offset + f * 4);
-                            short s = (short)Math.Clamp(sample * 32767f, short.MinValue, short.MaxValue);
-                            _captureBuf[f * 2] = s;
-                            _captureBuf[f * 2 + 1] = s;
-                        }
-                    }
-                    analyzer.FeedPcm(_captureBuf, frames);
-                }
-            }
-            return read;
-        }
-    }
-
-    /// <summary>
-    /// Wraps an AudioFileReader to loop playback indefinitely.
-    /// </summary>
-    private class LoopStream(AudioFileReader source) : WaveStream
-    {
-        public override WaveFormat WaveFormat => source.WaveFormat;
-        public override long Length => source.Length;
-        public override long Position
-        {
-            get => source.Position;
-            set => source.Position = value;
-        }
-
-        public override int Read(byte[] buffer, int offset, int count)
+        public int Read(float[] buffer, int offset, int count)
         {
             int totalRead = 0;
+            bool rewound = false;
             while (totalRead < count)
             {
                 int read = source.Read(buffer, offset + totalRead, count - totalRead);
-                if (read == 0)
+                if (read > 0)
                 {
-                    source.Position = 0; // Loop back to start
+                    totalRead += read;
+                    rewound = false;
+                    continue;
                 }
-                totalRead += read;
+                if (rewound) break; // nothing after rewinding (empty or unseekable): stop instead of spinning
+                source.CurrentTime = TimeSpan.Zero; // Loop back to start
+                rewound = true;
             }
             return totalRead;
         }

@@ -3,10 +3,12 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="clr-namespace:TERMinator.Windows.ViewModels"
              xmlns:controls="clr-namespace:TERMinator.Windows.Controls"
+             xmlns:conv="clr-namespace:TERMinator.Windows.Converters"
              Background="{StaticResource BackgroundDarkBrush}">
 
     <UserControl.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis" />
+        <conv:SnapshotPathToImageConverter x:Key="SnapshotConverter" />
     </UserControl.Resources>
 
     <Grid>
@@ -14,15 +16,36 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- Scrollable content for smaller windows -->
-        <ScrollViewer VerticalScrollBarVisibility="Auto"
-                      HorizontalScrollBarVisibility="Disabled">
-            <StackPanel HorizontalAlignment="Center"
-                        Width="600"
-                        Margin="20,20,20,20">
+        <!-- The whole layout scales uniformly with the window (up or down), centred, keeping its proportions.
+             Layout sizes inside stay in unscaled units, so the splash glitch overlays line up at any scale. -->
+        <Viewbox x:Name="HomeViewbox"
+                 Stretch="Uniform"
+                 StretchDirection="Both">
+            <!-- Two blocks in one grid. Stacked (default): bottom block in row 1 under the top block.
+                 Side-by-side (View menu): HomeView.SetSideBySide moves it to row 0, column 1. -->
+            <Grid x:Name="HomeLayoutGrid"
+                  HorizontalAlignment="Center"
+                  Margin="20,20,20,20">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
 
-                <!-- Header Logo -->
+            <!-- Top card: logo, marquee, splash, history ticker -->
+            <Grid x:Name="HomeTopCard" Grid.Row="0" Grid.Column="0">
+                <Border Style="{StaticResource HomeCardShadow}" />
+                <Border Style="{StaticResource HomeCard}">
+            <StackPanel x:Name="HomeTopPanel"
+                        Width="600">
+
+                <!-- Header Logo (click opens the TERMinator page on deadmodemsociety.com) -->
                 <Image Source="/Assets/header_logo.png"
+                       Cursor="Hand"
+                       MouseLeftButtonUp="HeaderLogo_MouseLeftButtonUp"
                        Stretch="Uniform"
                        MaxHeight="80"
                        RenderOptions.BitmapScalingMode="NearestNeighbor"
@@ -49,7 +72,10 @@
                 </Border>
 
                 <!-- Splash Art with Glitch / Static / Scanline Overlays -->
-                <Grid x:Name="SplashContainer" ClipToBounds="True" Margin="0,0,0,16">
+                <!-- Clicking the art opens absinthebbs.net in the default browser (the overlay layers below are not hit-testable) -->
+                <Grid x:Name="SplashContainer" ClipToBounds="True" Margin="0,0,0,16"
+                      Cursor="Hand"
+                      MouseLeftButtonUp="SplashContainer_MouseLeftButtonUp">
                     <Image x:Name="SplashImage"
                            Source="/Assets/splash_screen.png"
                            Stretch="Uniform"
@@ -75,12 +101,98 @@
                             IsHitTestVisible="False" />
                 </Grid>
 
-                <!-- History Ticker -->
-                <controls:HistoryTicker Margin="0,0,0,20" />
+                <!-- History Ticker (click to open the full list) -->
+                <controls:HistoryTicker x:Name="FactsTicker" />
+
+            </StackPanel>
+                </Border>
+                <Border Style="{StaticResource HomeCardOutline}" BorderBrush="#FFFF2BD6">
+                    <Border.Effect>
+                        <DropShadowEffect Color="#FFFF2BD6" ShadowDepth="0" BlurRadius="14" Opacity="0" />
+                    </Border.Effect>
+                </Border>
+
+                <!-- Facts overlay: every ticker entry on its own card, laid over this card at 90% of its size.
+                     Opened by clicking the ticker; closed by the X, Esc, or clicking the dimmed backdrop.
+                     HomeView.ShowFactsOverlay sizes it to the card so it can never make the card grow. -->
+                <Grid x:Name="FactsOverlay"
+                      Visibility="Collapsed"
+                      Focusable="True"
+                      FocusVisualStyle="{x:Null}"
+                      KeyDown="FactsOverlay_KeyDown">
+                    <Border CornerRadius="10"
+                            Background="#B30D0D1A"
+                            MouseLeftButtonDown="FactsBackdrop_MouseLeftButtonDown" />
+
+                    <Grid x:Name="FactsCard"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center">
+                        <Border Style="{StaticResource HomeCardShadow}" />
+                        <Border Style="{StaticResource HomeCard}"
+                                Padding="18,14,10,14">
+                            <DockPanel>
+                                <Grid DockPanel.Dock="Top" Margin="0,0,8,10">
+                                    <TextBlock controls:DecryptText.Text="COMPUTING &amp; BBS HISTORY"
+                                               Foreground="{StaticResource AccentAmberBrush}"
+                                               FontSize="13"
+                                               FontWeight="Bold"
+                                               VerticalAlignment="Center" />
+                                    <Button HorizontalAlignment="Right"
+                                            Width="28" Height="28"
+                                            Padding="0"
+                                            ToolTip="Close (Esc)"
+                                            Click="FactsClose_Click">
+                                        <TextBlock Text="&#xE711;"
+                                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                   FontSize="11" />
+                                    </Button>
+                                </Grid>
+
+                                <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                              HorizontalScrollBarVisibility="Disabled"
+                                              Padding="0,0,8,0">
+                                    <ItemsControl x:Name="FactsList">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding StringFormat='&gt; {0}'}"
+                                                           FontFamily="Consolas"
+                                                           FontSize="12"
+                                                           Foreground="#FF55DD55"
+                                                           TextWrapping="Wrap"
+                                                           Margin="0,0,0,6" />
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </ScrollViewer>
+                            </DockPanel>
+                        </Border>
+                        <Border Style="{StaticResource HomeCardOutline}" BorderBrush="#FFFFAA00">
+                            <Border.Effect>
+                                <DropShadowEffect Color="#FFFFAA00" ShadowDepth="0" BlurRadius="14" Opacity="0" />
+                            </Border.Effect>
+                        </Border>
+                    </Grid>
+                </Grid>
+            </Grid>
+
+            <!-- Right-hand column (side-by-side) / lower column (stacked): Quick Connect card over the shortcuts card.
+                 HomeView.SetSideBySide moves this column between row 1 (stacked) and column 1 (side-by-side). -->
+            <Grid x:Name="HomeSideColumn" Grid.Row="1" Grid.Column="0" Margin="0,16,0,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+            <!-- Quick Connect card -->
+            <Grid x:Name="HomeBottomCard" Grid.Row="0">
+                <Border Style="{StaticResource HomeCardShadow}" />
+                <Border x:Name="HomeBottomCardBorder" Style="{StaticResource HomeCard}">
+            <StackPanel x:Name="HomeBottomPanel"
+                        Width="600">
 
                 <!-- Quick Connect -->
-                <StackPanel HorizontalAlignment="Center" Margin="0,0,0,20">
-                    <TextBlock Text="QUICK CONNECT"
+                <StackPanel x:Name="QuickConnectBlock" HorizontalAlignment="Center">
+                    <TextBlock controls:DecryptText.Text="QUICK CONNECT"
                                Foreground="{StaticResource AccentAmberBrush}"
                                FontSize="11" FontWeight="Bold"
                                HorizontalAlignment="Center"
@@ -94,11 +206,16 @@
                                 <Grid Width="172" Height="150">
                                     <!-- Filled state: snapshot + name -->
                                     <StackPanel Visibility="{Binding HasQuickConnect1, Converter={StaticResource BoolToVis}}">
-                                        <Image Width="172" Height="130"
-                                               Source="{Binding QuickConnect1Image}"
-                                               Stretch="UniformToFill"
+                                        <Grid Width="172" Height="129">
+                                            <Image x:Name="QuickConnectImage1"
+                                               Width="172" Height="129"
+                                               Source="{Binding QuickConnect1Image, Converter={StaticResource SnapshotConverter}}"
+                                               Stretch="Fill"
                                                RenderOptions.BitmapScalingMode="NearestNeighbor" />
-                                        <TextBlock Text="{Binding QuickConnect1Label}"
+                                            <controls:TargetLockOverlay Target="{Binding QuickConnect1Target}" />
+                                        </Grid>
+                                        <TextBlock controls:DecryptText.Text="{Binding QuickConnect1Label}"
+                                                   controls:DecryptText.ReplayOnHover="True"
                                                    Foreground="{StaticResource AccentGreenBrush}"
                                                    FontSize="11" TextAlignment="Center"
                                                    TextTrimming="CharacterEllipsis"
@@ -134,11 +251,16 @@
                                 <Grid Width="172" Height="150">
                                     <!-- Filled state: snapshot + name -->
                                     <StackPanel Visibility="{Binding HasQuickConnect2, Converter={StaticResource BoolToVis}}">
-                                        <Image Width="172" Height="130"
-                                               Source="{Binding QuickConnect2Image}"
-                                               Stretch="UniformToFill"
+                                        <Grid Width="172" Height="129">
+                                            <Image x:Name="QuickConnectImage2"
+                                               Width="172" Height="129"
+                                               Source="{Binding QuickConnect2Image, Converter={StaticResource SnapshotConverter}}"
+                                               Stretch="Fill"
                                                RenderOptions.BitmapScalingMode="NearestNeighbor" />
-                                        <TextBlock Text="{Binding QuickConnect2Label}"
+                                            <controls:TargetLockOverlay Target="{Binding QuickConnect2Target}" />
+                                        </Grid>
+                                        <TextBlock controls:DecryptText.Text="{Binding QuickConnect2Label}"
+                                                   controls:DecryptText.ReplayOnHover="True"
                                                    Foreground="{StaticResource AccentGreenBrush}"
                                                    FontSize="11" TextAlignment="Center"
                                                    TextTrimming="CharacterEllipsis"
@@ -167,33 +289,167 @@
                                     Margin="0,6,0,0" />
                         </StackPanel>
                     </StackPanel>
+
+                    <!-- Slots 3-4: second row, only visible in the side-by-side layout (HomeView.SetSideBySide) -->
+                    <StackPanel x:Name="QuickConnectRow2"
+                                Orientation="Horizontal"
+                                HorizontalAlignment="Center"
+                                Margin="0,24,0,0"
+                                Visibility="Collapsed">
+                        <!-- Slot 3 -->
+                        <StackPanel>
+                            <Button Command="{Binding PickQuickConnect3Command}"
+                                    Style="{StaticResource QuickConnectTileButton}">
+                                <Grid Width="172" Height="150">
+                                    <!-- Filled state: snapshot + name -->
+                                    <StackPanel Visibility="{Binding HasQuickConnect3, Converter={StaticResource BoolToVis}}">
+                                        <Grid Width="172" Height="129">
+                                            <Image x:Name="QuickConnectImage3"
+                                               Width="172" Height="129"
+                                               Source="{Binding QuickConnect3Image, Converter={StaticResource SnapshotConverter}}"
+                                               Stretch="Fill"
+                                               RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                                            <controls:TargetLockOverlay Target="{Binding QuickConnect3Target}" />
+                                        </Grid>
+                                        <TextBlock controls:DecryptText.Text="{Binding QuickConnect3Label}"
+                                                   controls:DecryptText.ReplayOnHover="True"
+                                                   Foreground="{StaticResource AccentGreenBrush}"
+                                                   FontSize="11" TextAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Margin="0,4,0,0" />
+                                    </StackPanel>
+                                    <!-- Empty state: placeholder text -->
+                                    <StackPanel VerticalAlignment="Center"
+                                                Visibility="{Binding HasNoQuickConnect3, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="Quick Connect 3"
+                                                   Foreground="{StaticResource AccentAmberBrush}"
+                                                   FontSize="13" FontWeight="SemiBold"
+                                                   TextAlignment="Center" />
+                                        <TextBlock Text="Click to choose"
+                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                   FontSize="11"
+                                                   TextAlignment="Center"
+                                                   Margin="0,6,0,0" />
+                                    </StackPanel>
+                                </Grid>
+                            </Button>
+                            <Button Content="CONNECT"
+                                    Command="{Binding ConnectQuick3Command}"
+                                    Style="{StaticResource AmberButton}"
+                                    FontWeight="Bold"
+                                    HorizontalAlignment="Stretch"
+                                    Margin="0,6,0,0" />
+                        </StackPanel>
+
+                        <!-- Slot 4 -->
+                        <StackPanel Margin="12,0,0,0">
+                            <Button Command="{Binding PickQuickConnect4Command}"
+                                    Style="{StaticResource QuickConnectTileButton}">
+                                <Grid Width="172" Height="150">
+                                    <!-- Filled state: snapshot + name -->
+                                    <StackPanel Visibility="{Binding HasQuickConnect4, Converter={StaticResource BoolToVis}}">
+                                        <Grid Width="172" Height="129">
+                                            <Image x:Name="QuickConnectImage4"
+                                               Width="172" Height="129"
+                                               Source="{Binding QuickConnect4Image, Converter={StaticResource SnapshotConverter}}"
+                                               Stretch="Fill"
+                                               RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                                            <controls:TargetLockOverlay Target="{Binding QuickConnect4Target}" />
+                                        </Grid>
+                                        <TextBlock controls:DecryptText.Text="{Binding QuickConnect4Label}"
+                                                   controls:DecryptText.ReplayOnHover="True"
+                                                   Foreground="{StaticResource AccentGreenBrush}"
+                                                   FontSize="11" TextAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   Margin="0,4,0,0" />
+                                    </StackPanel>
+                                    <!-- Empty state: placeholder text -->
+                                    <StackPanel VerticalAlignment="Center"
+                                                Visibility="{Binding HasNoQuickConnect4, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="Quick Connect 4"
+                                                   Foreground="{StaticResource AccentAmberBrush}"
+                                                   FontSize="13" FontWeight="SemiBold"
+                                                   TextAlignment="Center" />
+                                        <TextBlock Text="Click to choose"
+                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                   FontSize="11"
+                                                   TextAlignment="Center"
+                                                   Margin="0,6,0,0" />
+                                    </StackPanel>
+                                </Grid>
+                            </Button>
+                            <Button Content="CONNECT"
+                                    Command="{Binding ConnectQuick4Command}"
+                                    Style="{StaticResource AmberButton}"
+                                    FontWeight="Bold"
+                                    HorizontalAlignment="Stretch"
+                                    Margin="0,6,0,0" />
+                        </StackPanel>
+                    </StackPanel>
+
                 </StackPanel>
-
-                <!-- Separator -->
-                <Separator Margin="0,0,0,20" />
-
-                <!-- Action Buttons -->
-                <StackPanel Orientation="Horizontal"
-                            HorizontalAlignment="Center"
-                            Margin="0,0,0,16">
-
-                    <Button Content="PHONEBOOK"
-                            Command="{Binding OpenPhonebookCommand}"
-                            Style="{StaticResource AmberButton}"
-                            FontWeight="Bold"
-                            Width="184" />
-
-                    <Button Content="SETTINGS"
-                            Command="{Binding OpenSettingsCommand}"
-                            Style="{StaticResource AmberButton}"
-                            FontWeight="Bold"
-                            Width="184"
-                            Margin="12,0,0,0" />
-
-                </StackPanel>
-
 
             </StackPanel>
-        </ScrollViewer>
+                </Border>
+                <Border Style="{StaticResource HomeCardOutline}" BorderBrush="#FF22E6FF">
+                    <Border.Effect>
+                        <DropShadowEffect Color="#FF22E6FF" ShadowDepth="0" BlurRadius="14" Opacity="0" />
+                    </Border.Effect>
+                </Border>
+            </Grid>
+
+            <!-- Shortcuts card: Phonebook, CRT effect, layout toggle, command line, Settings -->
+            <Grid x:Name="HomeShortcutsCard" Grid.Row="1" Margin="0,16,0,0">
+                <Border Style="{StaticResource HomeCardShadow}" />
+                <Border Style="{StaticResource HomeCard}" Padding="20,14,20,14">
+                    <Grid x:Name="HomeShortcutsPanel" Width="600">
+                        <UniformGrid Columns="5" Width="420" HorizontalAlignment="Center">
+                            <Button Style="{StaticResource HomeShortcutTile}"
+                                    Command="{Binding OpenPhonebookCommand}">
+                                <StackPanel>
+                                    <TextBlock Text="&#xE779;" Style="{StaticResource HomeShortcutIcon}" />
+                                    <TextBlock controls:DecryptText.Text="PHONEBOOK" controls:DecryptText.ReplayOnHover="True" Style="{StaticResource HomeShortcutLabel}" />
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource HomeShortcutTile}"
+                                    Command="{Binding OpenCrtCommand}">
+                                <StackPanel>
+                                    <TextBlock Text="&#xE7F4;" Style="{StaticResource HomeShortcutIcon}" />
+                                    <TextBlock controls:DecryptText.Text="CRT MODE" controls:DecryptText.ReplayOnHover="True" Style="{StaticResource HomeShortcutLabel}" />
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource HomeShortcutTile}"
+                                    Command="{Binding ToggleLayoutCommand}">
+                                <StackPanel>
+                                    <TextBlock Text="&#xE89A;" Style="{StaticResource HomeShortcutIcon}" />
+                                    <TextBlock controls:DecryptText.Text="LAYOUT" controls:DecryptText.ReplayOnHover="True" Style="{StaticResource HomeShortcutLabel}" />
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource HomeShortcutTile}"
+                                    Command="{Binding OpenCommandLineCommand}">
+                                <StackPanel>
+                                    <TextBlock Text="&#xE756;" Style="{StaticResource HomeShortcutIcon}" />
+                                    <TextBlock controls:DecryptText.Text="COMMAND" controls:DecryptText.ReplayOnHover="True" Style="{StaticResource HomeShortcutLabel}" />
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource HomeShortcutTile}"
+                                    Command="{Binding OpenSettingsCommand}">
+                                <StackPanel>
+                                    <TextBlock Text="&#xE713;" Style="{StaticResource HomeShortcutIcon}" />
+                                    <TextBlock controls:DecryptText.Text="SETTINGS" controls:DecryptText.ReplayOnHover="True" Style="{StaticResource HomeShortcutLabel}" />
+                                </StackPanel>
+                            </Button>
+                        </UniformGrid>
+                    </Grid>
+                </Border>
+                <Border Style="{StaticResource HomeCardOutline}" BorderBrush="#FF7B5CFF">
+                    <Border.Effect>
+                        <DropShadowEffect Color="#FF7B5CFF" ShadowDepth="0" BlurRadius="14" Opacity="0" />
+                    </Border.Effect>
+                </Border>
+            </Grid>
+            </Grid>
+            </Grid>
+        </Viewbox>
     </Grid>
 </UserControl>

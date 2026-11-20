@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Tests for Rainwire's window protocol layer (src/TERMinator.Windows/RainwireWm), which has no WPF in it,
+       and for the main terminal's mouse rules (Controls/TerminalMouseRules.cs).
+       Its own console app, outside the app's folder and solution, so the app's build is unchanged.
+       Run: dotnet run -c Release   (add "live <host> <port>" with wmpipe.exe beside it for the end-to-end test) -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>RainwireWmHarness</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\TERMinator.Windows\RainwireWm\WmMessage.cs" Link="Linked\WmMessage.cs" />
+    <Compile Include="..\..\src\TERMinator.Windows\RainwireWm\WmTerminal.cs" Link="Linked\WmTerminal.cs" />
+    <Compile Include="..\..\src\TERMinator.Windows\RainwireWm\WmSession.cs" Link="Linked\WmSession.cs" />
+    <Compile Include="..\..\src\TERMinator.Windows\RainwireWm\Cp437.cs" Link="Linked\Cp437.cs" />
+    <Compile Include="..\..\src\TERMinator.Windows\RainwireWm\WmTheme.cs" Link="Linked\WmTheme.cs" />
+    <Compile Include="..\..\src\TERMinator.Windows\Controls\TerminalMouseRules.cs" Link="Linked\TerminalMouseRules.cs" />
+    <None Include="testdata\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

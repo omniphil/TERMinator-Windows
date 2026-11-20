@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 
 namespace TERMinator.Windows.Services;
 
@@ -12,8 +12,11 @@ public static class NativeBridge
 
     // Connection type constants (from conn.h)
     public const int CONN_TYPE_TELNET = 3;
+    public const int CONN_TYPE_RAW = 4;
     public const int CONN_TYPE_SSH = 5;
     public const int CONN_TYPE_TELNETS = 12;
+    public const int CONN_TYPE_WEBSOCKET = 14;
+    public const int CONN_TYPE_WEBSOCKETS = 15;
 
     // Transfer state constants
     public const int TRANSFER_IDLE = 0;
@@ -32,6 +35,10 @@ public static class NativeBridge
     public const int SCREEN_MODE_132X30 = 5;
     public const int SCREEN_MODE_132X40 = 6;
     public const int SCREEN_MODE_132X50 = 7;
+    public const int SCREEN_MODE_132X60 = 8;
+    public const int SCREEN_MODE_C64_40X25 = 9;    // Commodore 64, PETSCII
+    public const int SCREEN_MODE_C128_40X25 = 10;  // Commodore 128 40-col, PETSCII
+    public const int SCREEN_MODE_C128_80X25 = 11;  // Commodore 128 80-col, PETSCII
 
     // ================================================================
     // Lifecycle
@@ -79,6 +86,17 @@ public static class NativeBridge
     public static extern int syncterm_send_string(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string str);
 
+    // Physical key reports (CSI = 1 h / CSI = 2 h) -- SyncDoom and the other termgfx doors
+    /// <summary>Bit 0: physical key reports on. Bit 1: typed key bytes suppressed. 0 when not connected.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_key_modes();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_key_event_win32(int vk, int scan, int extended, int pressed);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_key_release_all();
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_process_data();
 
@@ -91,6 +109,15 @@ public static class NativeBridge
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_get_screen_buffer(int[] buffer, int bufferLen);
+
+    /// <summary>
+    /// True-colour screen fetch: same packed cells as syncterm_get_screen_buffer, plus the
+    /// per-cell 24-bit foreground/background colours (0x00RRGGBB) already resolved from the
+    /// palette or from a literal ESC[38;2;R;G;Bm colour. One call, so the native dirty flag is
+    /// cleared exactly once per frame. All three arrays must be at least bufferLen long.
+    /// </summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_screen_buffer_rgb(int[] buffer, int[] fg, int[] bg, int bufferLen);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_get_palette(int[] palette);
@@ -112,6 +139,18 @@ public static class NativeBridge
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_get_cursor_type();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_cursor_start();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_cursor_end();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_cursor_blinks();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_ciolib_fg();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_is_screen_dirty();
@@ -143,6 +182,11 @@ public static class NativeBridge
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void syncterm_set_hide_status_line(int hide);
 
+    /// <summary>SSH blank login, set before every connect: 1 = no credentials and never a prompt (ssh.c
+    /// ssh_blank_login). Not in DLLs built before 2026-10-01 (PORT_TO_MAC_LINUX.md §12.61).</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_set_ssh_blank_login(int on);
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void syncterm_set_screen_mode(int mode);
 
@@ -155,6 +199,14 @@ public static class NativeBridge
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_get_connection_stats(long[] stats);
+
+    /// <summary>Modem speed emulation in bps; 0 = full speed (a board's own ESC[*r still applies).</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_set_emulated_bps(int bps);
+
+    /// <summary>The speed incoming data is metered at: the user's setting, else the board's; 0 = full speed.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_effective_bps();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_get_font_bitmap(byte[] buffer, int bufferLen);
@@ -170,8 +222,14 @@ public static class NativeBridge
     public static extern int syncterm_debug_dump_screen(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string filepath, int numRows);
 
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_ssh_debug_log(byte[] buffer, int bufferLen);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_clear_ssh_debug_log();
+
     // ================================================================
-    // ZMODEM File Transfer
+    // File Transfer (ZMODEM and X/YMODEM)
     // ================================================================
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -188,6 +246,64 @@ public static class NativeBridge
     public static extern int syncterm_zmodem_send(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string filePath);
 
+    // Batch upload: queue files, then send them all in one ZMODEM session.
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_upload_queue_clear();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_upload_queue_add(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string filePath);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_upload_queue_count();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_zmodem_send_batch();
+
+    // Transfer > ZMODEM 8K Blocks: let uploads grow to 8K subpackets
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_zmodem_set_8k(int enable);
+
+    // Largest subpacket received in this transfer (downloads: the board's block size)
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern uint syncterm_zmodem_largest_rx_block();
+
+    // ---------------- X/YMODEM ----------------
+    //
+    // Unlike ZMODEM these never auto-start: the BBS just begins NAKing, so the
+    // user picks the protocol on both ends. Both calls block for the whole
+    // transfer — run them off the UI thread, exactly like the ZMODEM ones.
+
+    /// <summary>Mode bits for the X/YMODEM calls. Values mirror sbbs3/sexyz.h
+    /// (and syncterm/term.h for <see cref="Xmodem128B"/>) — do not renumber.</summary>
+    public static class XferMode
+    {
+        public const int Xmodem     = 1 << 2;
+        public const int Ymodem     = 1 << 3;
+        public const int Crc        = 1 << 5;   // CRC-16 instead of 8-bit checksum
+        public const int GMode      = 1 << 6;   // streaming -g variant (no per-block ACK)
+        public const int Overwrite  = 1 << 9;   // clobber an existing file instead of renaming
+        public const int Xmodem128B = 1 << 10;  // pin 128-byte blocks (what 8-bit boards want)
+    }
+
+    /// <summary>
+    /// Receive via X/YMODEM. <paramref name="savePath"/> is REQUIRED for XMODEM —
+    /// the protocol carries no filename — and ignored for YMODEM, which takes the
+    /// name from its header block and writes to the download directory.
+    /// Returns the number of files received, or negative on error.
+    /// </summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_xmodem_receive(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string? savePath, int mode);
+
+    /// <summary>Send one file via X/YMODEM. Returns 0 on success, negative on error.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_xmodem_send(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string filePath, int mode);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_transfer_file_index(out int current, out int total);
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void syncterm_transfer_cancel();
 
@@ -202,6 +318,19 @@ public static class NativeBridge
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_get_transfer_error(byte[] buffer, int bufferLen);
+
+    /// <summary>
+    /// Drain protocol status lines produced since the last call. Each line is
+    /// a severity char ('I', 'W', 'E') followed by the message, separated by
+    /// '\n'. Returns bytes written. Lines are handed out once, so polling
+    /// repeatedly never repeats a line.
+    /// </summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_transfer_log(byte[] buffer, int bufferLen);
+
+    /// <summary>Discard pending status lines, so a new transfer starts clean.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_clear_transfer_log();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void syncterm_transfer_reset();
@@ -250,6 +379,30 @@ public static class NativeBridge
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_get_audio_command(byte[] buffer, int bufferLen);
 
+    // TRACE (TERMinator Render And Compute Engine): native/trace_bridge.c
+
+    /// <summary>What TRACE can run ("wasm=1"), for the reply to a door's TRACE;Query.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_trace_set_modules([MarshalAs(UnmanagedType.LPUTF8Str)] string modules);
+
+    /// <summary>Takes the oldest queued TRACE command into buffer: its length, 0 when none, -1 if buffer is too small.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_trace_poll(byte[] buffer, int bufferLen);
+
+    // TERMinator:Pic (Rainwire's pictures): native/pic_bridge.c
+
+    /// <summary>Takes the oldest queued Pic command ("Show;id=..;rect=..;path=..", "Hide;id=..", "HideAll") into
+    /// buffer: its length, 0 when none, -1 if buffer is too small.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_pic_poll(byte[] buffer, int bufferLen);
+
+    // Rainwire:UI (a Rainwire board's menus drawn by the app, 1.1.6): native/ui_bridge.c
+
+    /// <summary>Takes the oldest queued Rainwire:UI message ("Verb[;b64=..][;path=..]") into buffer: its length, 0 when
+    /// none, -1 if buffer is too small.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_ui_poll(byte[] buffer, int bufferLen);
+
     // ================================================================
     // Session Logging
     // ================================================================
@@ -271,6 +424,11 @@ public static class NativeBridge
     public static extern int syncterm_get_scrollback_buffer(
         int offset, int count, int[] buffer, int bufferLen);
 
+    /// <summary>True-colour scrollback fetch — see syncterm_get_screen_buffer_rgb.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_get_scrollback_buffer_rgb(
+        int offset, int count, int[] buffer, int[] fg, int[] bg, int bufferLen);
+
     // ================================================================
     // Sixel Graphics
     // ================================================================
@@ -281,11 +439,42 @@ public static class NativeBridge
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_is_sixel_dirty();
 
+    /// <summary>Blocks up to timeoutMs until received data is waiting; returns as soon as it arrives.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_wait_for_data(int timeoutMs);
+
+    /// <summary>The board's SyncTERM APC cache directory (C;S stores, audio loads, JXL frames).</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_set_apc_cache_dir([MarshalAs(UnmanagedType.LPUTF8Str)] string dir);
+
+    /// <summary>Diag: the terminal detection sees (0 TERMinator, 1 SyncTERM 1.10a, 2 older SyncTERM, 3 plain ANSI,
+    /// 4 a dumb terminal with no ANSI;
+    /// native/apc_bridge.c). Never saved: TERMinator again at every start.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_set_term_mode(int mode);
+
+    /// <summary>The soundtrack setting for SyncTERM:A audio; while off, doors are told there is no audio.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_set_apc_audio_enabled(int enabled);
+
+    /// <summary>Pulls frames of the native SyncTERM audio mix (S16 stereo 44.1 kHz); returns the audible leading frames.</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_apc_audio_pull(short[] buffer, int frames);
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_get_sixel_dimensions(out int width, out int height);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_get_sixel_buffer(int[] buffer, int bufferLen);
+
+    /// <summary>
+    /// Copies only the pixel layer's changed rectangle into a bitmap back buffer (destW x destH, destStride pixels
+    /// per row); full copies everything. Returns pixels copied, 0 for nothing, -1 when the layer isn't that size
+    /// (bw x bh is its size).
+    /// </summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int syncterm_copy_sixel_pixels(IntPtr dest, int destW, int destH, int destStride, int full,
+        out int x, out int y, out int w, out int h, out int bw, out int bh);
 
     // ================================================================
     // MOD/Tracker Audio
@@ -306,6 +495,9 @@ public static class NativeBridge
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int syncterm_mod_is_playing();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void syncterm_mod_restart();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void syncterm_mod_seek(int positionMs);

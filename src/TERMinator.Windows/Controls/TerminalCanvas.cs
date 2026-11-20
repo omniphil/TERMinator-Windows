@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -26,17 +28,32 @@ public class TerminalCanvas : FrameworkElement
     private byte[]? _fontData;
     private int _fontDataHeight = FontHeight;
 
-    // Glyph cache: key = (ch << 16 | fg << 8 | bg), value = pre-rendered pixels
-    private readonly Dictionary<int, int[]> _glyphCache = new();
+    // Glyph cache: key = ch | fgRGB | bgRGB | transparent, value = pre-rendered pixels.
+    // Keyed on the actual 24-bit COLOURS rather than 4-bit palette indices, because with true
+    // colour a cell's colour is no longer an index — so the old int key (ch<<16|fg<<8|bg) could
+    // not represent it. That makes the key space unbounded, hence GlyphCacheLimit below.
+    private readonly Dictionary<long, int[]> _glyphCache = new();
 
-    // Current palette (16 ARGB colors)
+    // A gradient-heavy true-colour screen can mint a new glyph per cell, so cap the cache and
+    // drop it wholesale when it gets silly. Each entry is FontWidth*height ints (~512 bytes),
+    // so this bounds it at roughly 1 MB.
+    private const int GlyphCacheLimit = 2048;
+
+    // Current palette (16 ARGB colors) — still used for the legacy path and the cursor
     private readonly int[] _paletteArgb = new int[16];
 
     // Previous screen state for dirty optimization
     private int[]? _prevScreen;
+    // ...and the colours that went with it: a cell can keep identical packed bits while its
+    // true colour changes, so the dirty check has to compare colour as well or the screen
+    // silently keeps the old shade.
+    private int[]? _prevFg;
+    private int[]? _prevBg;
 
     // Last received screen buffer (kept for re-render after font change)
     private int[]? _lastScreenBuffer;
+    private int[]? _lastFg;
+    private int[]? _lastBg;
 
     // Persistent pixel buffer (reused across frames to avoid black flicker)
     private int[]? _pixels;
@@ -47,22 +64,50 @@ public class TerminalCanvas : FrameworkElement
     private int _sixelHeight;
     private bool _hasSixelData;
 
-    // Cursor state
-    private const int CursorTypeNone = 0;
-    private const int CursorTypeSolid = 1;
-    private const int CursorTypeNormal = 2;
+    // Background underlay region (TAP+ bgshow/bgset/bghide)
+    // Image display handled by XAML element in TerminalView; canvas only tracks region for transparent cells
+    private bool _bgActive;
+    private int _bgRow1 = 1, _bgCol1 = 1, _bgRow2 = 25, _bgCol2 = 80; // 1-based inclusive
+
+    // Tile atlas system (TAP+ tileset/tilemap/tile)
+    private int[]? _tileAtlasPixels;
+    private int _tileAtlasWidth, _tileAtlasHeight;
+    private int _tileSpriteW, _tileSpriteH;
+    private int _tileAtlasCols;
+    private bool _tileActive;
+    private double _tileOpacity = 1.0;
+    private int _tileRow1, _tileCol1, _tileRow2, _tileCol2; // 1-based inclusive
+    private int[,]? _tileGrid; // [row, col] within tile region, -1 = empty
+    private WriteableBitmap? _tileBitmap;
+    private int[]? _tilePixels;
+    private bool _tileBitmapDirty;
+    private bool _tileBatchMode;
+    private int _tileScale = 1; // 1=8x16, 2=16x32, 4=32x64 pixels per cell
+
+    // Cursor state — scanline-based matching SyncTERM bitmap_con.c
     private int _cursorX, _cursorY;
     private bool _cursorVisible;
-    private int _cursorType = CursorTypeNormal;
+    private int _cursorStart = 14;  // Top scanline of cursor within cell
+    private int _cursorEnd = 15;    // Bottom scanline of cursor within cell
+    private bool _cursorBlinks = true;  // Whether cursor blinks (false = steady/always visible)
+    private int _ciolibFg = 0xAAAAAA; // Resolved cursor fg color as 0x00RRGGBB
     private bool _cursorBlinkOn = true;
+    private bool _textBlinkOn = true;  // Separate text blink phase (266ms, every 2nd cursor tick)
+    private int _blinkTickCount;       // Counts 133ms ticks for text blink timing
     private System.Windows.Threading.DispatcherTimer? _cursorTimer;
-    private DateTime _lastScreenUpdateTime = DateTime.MinValue;
 
-    // Only show cursor after the screen has been idle (no screen updates)
-    // for this long. While data is flowing (BBS drawing), cursor stays
-    // hidden. When data stops (BBS waiting for input), cursor appears.
-    // Matches SyncTERM behavior where cursor is only visible at rest.
-    private const int CursorIdleThresholdMs = 200;
+    // URL detection for underline rendering (matches Android behavior)
+    // ESC[4m underline data is tracked in cells but not rendered,
+    // since most BBSes send underline codes that were historically ignored.
+    // Instead, we detect URLs in screen text and underline only those.
+    private static readonly Regex UrlPattern = new(
+        @"(https?://|ftp://|www\.)[^\s<>\[\](){}'""`,;]+[^\s<>\[\](){}'""`,;.!?]",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private record struct UrlRegion(int StartRow, int StartCol, int EndRow, int EndCol);
+    private List<UrlRegion> _detectedUrls = new();
+    /// <summary>Cells drawn inside a board's OSC 8 link (12.62), live screen only; null when there are none.</summary>
+    private bool[]? _oscLinkMask;
 
     // Text blink state (SGR 5/6 — ANSI blink attribute)
     private bool _hasBlinkingCells;
@@ -127,18 +172,104 @@ public class TerminalCanvas : FrameworkElement
     /// Get the screen-space rectangle where the BBS terminal content is rendered.
     /// Used for positioning overlays (images, video) relative to the terminal area.
     /// </summary>
+    /// <summary>
+    /// Raised from OnRender when the picture rect (<see cref="GetBbsScreenRect"/>) moves or resizes — a window
+    /// resize, a mode change that swaps the bitmap size, or a new forced aspect. The CRT effect listens so its
+    /// tube stays on the picture and off the letterbox bands. Only fires on change, never per frame.
+    /// </summary>
+    public event EventHandler? RenderRectChanged;
+    private Rect _lastRenderRect = Rect.Empty;
+
     public Rect GetBbsScreenRect()
     {
         if (_bitmap == null) return new Rect(0, 0, ActualWidth, ActualHeight);
-
-        double scaleX = ActualWidth / _bitmap.PixelWidth;
-        double scaleY = ActualHeight / _bitmap.PixelHeight;
-        double scale = Math.Min(scaleX, scaleY);
-        double renderW = _bitmap.PixelWidth * scale;
-        double renderH = _bitmap.PixelHeight * scale;
-        double offsetX = (ActualWidth - renderW) / 2;
-
+        var (offsetX, renderW, renderH, _, _) = ComputeRenderRect();
         return new Rect(offsetX, 0, renderW, renderH);
+    }
+
+    /// <summary>
+    /// Forced display aspect (width/height) for the terminal picture, or null to show the
+    /// bitmap at its natural pixel aspect. Every mode the app offers sets one, because no text
+    /// mode had square pixels: 80x25 is a 720x400 grid that filled a 4:3 monitor, and the
+    /// 40-column Commodore modes render 320x200 and are shown at 6:5 like the real machine.
+    /// Leaving it null renders the pixel grid's own shape, which is wider and squatter than
+    /// the art was drawn for.
+    /// </summary>
+    public double? DisplayAspect { get; set; }
+
+    /// <summary>
+    /// When set, keyboard input is translated to PETSCII (Commodore) codes instead of
+    /// ANSI escape sequences: swapped letter case, C64 cursor/colour/function keys.
+    /// </summary>
+    public bool PetsciiMode { get; set; }
+
+    /// <summary>Effective aspect of the rendered picture (width / height).</summary>
+    private double EffectiveAspect(double bitmapW, double bitmapH)
+    {
+        if (DisplayAspect is double forced && forced > 0) return forced;
+        return bitmapH > 0 ? bitmapW / bitmapH : 1.6;
+    }
+
+    /// <summary>
+    /// Where the terminal bitmap lands inside the control: horizontally centred, scaled to
+    /// fit while keeping the effective aspect. Returns per-axis scales because a forced
+    /// aspect makes them differ.
+    /// </summary>
+    private (double offsetX, double renderW, double renderH, double scaleX, double scaleY) ComputeRenderRect()
+    {
+        if (_bitmap == null) return (0, ActualWidth, ActualHeight, 1, 1);
+        double aspect = EffectiveAspect(_bitmap.PixelWidth, _bitmap.PixelHeight);
+        double renderW = ActualWidth;
+        double renderH = renderW / aspect;
+        if (renderH > ActualHeight)
+        {
+            renderH = ActualHeight;
+            renderW = renderH * aspect;
+        }
+        double offsetX = (ActualWidth - renderW) / 2;
+        return (offsetX, renderW, renderH, renderW / _bitmap.PixelWidth, renderH / _bitmap.PixelHeight);
+    }
+
+    /// <summary>
+    /// Capture the BBS terminal content as a bitmap (excludes black padding bars).
+    /// Includes the bitmap, sixel/tile overlays, and cursor — anything OnRender draws.
+    /// Returns null if the canvas has not been laid out or has no content yet.
+    /// </summary>
+    public BitmapSource? CaptureSnapshot()
+    {
+        if (_bitmap == null || ActualWidth <= 0 || ActualHeight <= 0) return null;
+
+        var dpi = VisualTreeHelper.GetDpi(this);
+        int pixelW = (int)Math.Ceiling(ActualWidth * dpi.DpiScaleX);
+        int pixelH = (int)Math.Ceiling(ActualHeight * dpi.DpiScaleY);
+        if (pixelW <= 0 || pixelH <= 0) return null;
+
+        var rtb = new RenderTargetBitmap(
+            pixelW, pixelH,
+            dpi.PixelsPerInchX, dpi.PixelsPerInchY,
+            PixelFormats.Pbgra32);
+        rtb.Render(this);
+
+        var rect = GetBbsScreenRect();
+        if (rect.Width <= 0 || rect.Height <= 0)
+        {
+            rtb.Freeze();
+            return rtb;
+        }
+
+        int cropX = Math.Max(0, (int)Math.Round(rect.X * dpi.DpiScaleX));
+        int cropY = Math.Max(0, (int)Math.Round(rect.Y * dpi.DpiScaleY));
+        int cropW = Math.Min(rtb.PixelWidth - cropX, (int)Math.Round(rect.Width * dpi.DpiScaleX));
+        int cropH = Math.Min(rtb.PixelHeight - cropY, (int)Math.Round(rect.Height * dpi.DpiScaleY));
+        if (cropW <= 0 || cropH <= 0)
+        {
+            rtb.Freeze();
+            return rtb;
+        }
+
+        var cropped = new CroppedBitmap(rtb, new Int32Rect(cropX, cropY, cropW, cropH));
+        cropped.Freeze();
+        return cropped;
     }
 
     public event Action<byte[]>? InputGenerated;
@@ -152,6 +283,12 @@ public class TerminalCanvas : FrameworkElement
     public int BitmapWidth => _bitmap?.PixelWidth ?? 0;
     public int BitmapHeight => _bitmap?.PixelHeight ?? 0;
     public bool IsSelecting => _isSelecting;
+
+    /// <summary>The cell under a point, 0-based, as selection maps it (TerminalMouse.cs uses it for mouse reports).</summary>
+    internal (int col, int row) CellAt(Point p) => ScreenToCell(p.X, p.Y);
+
+    /// <summary>True while the view shows scrollback; a click then returns to the live screen.</summary>
+    internal bool IsScrolledBack => _scrollOffset > 0;
 
     /// <summary>
     /// Get raw font bitmap rows for a character (for diagnostics).
@@ -173,8 +310,7 @@ public class TerminalCanvas : FrameworkElement
     {
         get
         {
-            double h = _rows * _fontDataHeight;
-            return h > 0 ? (_cols * FontWidth) / h : 1.6;
+            return EffectiveAspect(_cols * FontWidth, _rows * _fontDataHeight);
         }
     }
 
@@ -199,6 +335,7 @@ public class TerminalCanvas : FrameworkElement
     public TerminalCanvas()
     {
         Focusable = true;
+        TerminalMouse.Attach(this);  // xterm mouse reports when a board asks (TerminalMouse.cs)
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.NearestNeighbor);
         RenderOptions.SetEdgeMode(this, EdgeMode.Aliased);
 
@@ -213,25 +350,45 @@ public class TerminalCanvas : FrameworkElement
         for (int i = 0; i < 16; i++)
             _paletteArgb[i] = unchecked((int)(0xFF000000 | defaultPalette[i]));
 
-        // Cursor blink timer
+        // Cursor blink timer — 133ms matches SyncTERM bitmap_con.c blinker_thread default
         _cursorTimer = new System.Windows.Threading.DispatcherTimer
         {
-            Interval = TimeSpan.FromMilliseconds(530)
+            Interval = TimeSpan.FromMilliseconds(133)
         };
         _cursorTimer.Tick += (_, _) =>
         {
+            // Cursor blinks every 133ms tick (matching SyncTERM blinker_thread)
             _cursorBlinkOn = !_cursorBlinkOn;
-            // Re-render blinking cells when blink state changes
-            if (_hasBlinkingCells && _lastScreenBuffer != null && _scrollOffset == 0)
+
+            // Text blink (SGR 5/6) toggles every 2nd tick = 266ms (matching SyncTERM)
+            _blinkTickCount++;
+            bool textChanged = false;
+            if (_blinkTickCount >= 2)
+            {
+                _blinkTickCount = 0;
+                _textBlinkOn = !_textBlinkOn;
+                textChanged = true;
+            }
+
+            // Re-render blinking cells only when text blink phase changes
+            if (textChanged && _hasBlinkingCells && _lastScreenBuffer != null && _scrollOffset == 0)
             {
                 _prevScreen = null; // Force full redraw so blink state applies
-                RenderScreen(_lastScreenBuffer);
+                RenderScreen(_lastScreenBuffer, _lastFg, _lastBg);
             }
             InvalidateVisual();
         };
 
-        Loaded += (_, _) => _cursorTimer.Start();
-        Unloaded += (_, _) => _cursorTimer.Stop();
+        Loaded += (_, _) =>
+        {
+            _cursorTimer.Start();
+            AttachPhysicalKeys();
+        };
+        Unloaded += (_, _) =>
+        {
+            _cursorTimer.Stop();
+            DetachPhysicalKeys();
+        };
     }
 
     /// <summary>
@@ -250,6 +407,18 @@ public class TerminalCanvas : FrameworkElement
         _cursorY = 0;
         _cursorVisible = false;
         CancelSelection();
+
+        // Clear detected URLs from previous session
+        _detectedUrls.Clear();
+
+        // Clear tile/bg underlay state
+        _bgActive = false;
+        _tileActive = false;
+        _tileAtlasPixels = null;
+        _tileGrid = null;
+        _tileBitmap = null;
+        _tilePixels = null;
+        _tileBitmapDirty = false;
 
         // Reset palette to default CGA colors
         var defaultPalette = new uint[]
@@ -295,13 +464,17 @@ public class TerminalCanvas : FrameworkElement
             int bmpW = _cols * FontWidth;
             int bmpH = _rows * _fontDataHeight;
             _bitmap = new WriteableBitmap(bmpW, bmpH, 96, 96, PixelFormats.Bgra32, null);
+
+            // Rebuild tile bitmap with new cell height
+            if (_tileActive && _tileGrid != null)
+                RebuildTileBitmap();
         }
 
         // Re-render immediately with the last known screen buffer
         // so the screen isn't stuck black if the BBS is idle
         if (_lastScreenBuffer != null && _bitmap != null)
         {
-            RenderScreen(_lastScreenBuffer);
+            RenderScreen(_lastScreenBuffer, _lastFg, _lastBg);
             InvalidateVisual();
         }
     }
@@ -325,8 +498,12 @@ public class TerminalCanvas : FrameworkElement
         }
     }
 
-    public void UpdateScreen(int[] screenBuffer, int width, int height,
-                              int cursorX, int cursorY, bool cursorVisible, int cursorType = CursorTypeNormal)
+    /// <param name="cellFg">Per-cell 24-bit foreground colours from the native true-colour
+    /// fetch, or null to fall back to the legacy 16-colour palette path.</param>
+    /// <param name="cellBg">Per-cell 24-bit background colours, same contract as cellFg.</param>
+    public void UpdateScreen(int[] screenBuffer, int[]? cellFg, int[]? cellBg, int width, int height,
+                              int cursorX, int cursorY, bool cursorVisible, int cursorType = 2,
+                              int cursorStart = 14, int cursorEnd = 15, int cursorBlinks = 1, int ciolibFg = 0xAAAAAA)
     {
         if (width != _cols || height != _rows || _bitmap == null)
         {
@@ -350,24 +527,39 @@ public class TerminalCanvas : FrameworkElement
         _cursorX = cursorX;
         _cursorY = cursorY;
         _cursorVisible = cursorVisible;
-        _cursorType = cursorType;
-        _lastScreenUpdateTime = DateTime.UtcNow;
+        _cursorStart = cursorStart;
+        _cursorEnd = cursorEnd;
+        _cursorBlinks = cursorBlinks != 0;
+        _ciolibFg = ciolibFg;
 
-        // Keep a copy for re-render after font change
+        // Keep a copy for re-render after font change — colours included, or a re-render
+        // (font change, returning from scrollback) would repaint the screen in the wrong shades.
         int cellCount2 = width * height;
         if (_lastScreenBuffer == null || _lastScreenBuffer.Length != cellCount2)
             _lastScreenBuffer = new int[cellCount2];
         Array.Copy(screenBuffer, _lastScreenBuffer, Math.Min(screenBuffer.Length, cellCount2));
+        if (cellFg != null && cellBg != null)
+        {
+            if (_lastFg == null || _lastFg.Length != cellCount2) _lastFg = new int[cellCount2];
+            if (_lastBg == null || _lastBg.Length != cellCount2) _lastBg = new int[cellCount2];
+            Array.Copy(cellFg, _lastFg, Math.Min(cellFg.Length, cellCount2));
+            Array.Copy(cellBg, _lastBg, Math.Min(cellBg.Length, cellCount2));
+        }
+        else
+        {
+            _lastFg = null;
+            _lastBg = null;
+        }
 
         // If scrolled back, save live data but don't render it
         if (_scrollOffset > 0)
             return;
 
-        RenderScreen(screenBuffer);
+        RenderScreen(screenBuffer, cellFg, cellBg);
         InvalidateVisual();
     }
 
-    private void RenderScreen(int[] screenBuffer)
+    private void RenderScreen(int[] screenBuffer, int[]? cellFg, int[]? cellBg)
     {
         if (_bitmap == null) return;
 
@@ -390,8 +582,24 @@ public class TerminalCanvas : FrameworkElement
             _pixels = new int[pixelCount];
 
         int cellCount = _cols * _rows;
-        bool fullRedraw = _prevScreen == null || _prevScreen.Length != cellCount;
+        bool trueColour = cellFg != null && cellBg != null;
+        bool fullRedraw = _prevScreen == null || _prevScreen.Length != cellCount
+                          || (trueColour && (_prevFg == null || _prevFg.Length != cellCount));
+
+        // No cell changed (a sixel or JXL frame, a cursor move): the bitmap already shows this screen, so skip
+        // the URL scan and the upload
+        if (!fullRedraw && screenBuffer.Length >= cellCount
+            && screenBuffer.AsSpan(0, cellCount).SequenceEqual(_prevScreen)
+            && (!trueColour || (cellFg!.Length >= cellCount && cellBg!.Length >= cellCount
+                                && cellFg.AsSpan(0, cellCount).SequenceEqual(_prevFg)
+                                && cellBg.AsSpan(0, cellCount).SequenceEqual(_prevBg))))
+            return;
+
+        // Detect URLs for underline rendering (matches Android behavior)
+        DetectUrls(screenBuffer);
         _hasBlinkingCells = false;
+        int minRow = int.MaxValue;
+        int maxRow = -1;
 
         for (int i = 0; i < cellCount && i < screenBuffer.Length; i++)
         {
@@ -401,36 +609,70 @@ public class TerminalCanvas : FrameworkElement
             if ((cell & 0x8000) != 0)
                 _hasBlinkingCells = true;
 
-            // Skip unchanged cells
-            if (!fullRedraw && _prevScreen![i] == cell)
+            // True colour of this cell. Native already resolved the palette lookup, the literal
+            // ESC[38;2;R;G;Bm case, and the DOS blink/background-intensity rule, so there is no
+            // index arithmetic to do here — only the alpha to add.
+            int rawFg = 0, rawBg = 0;
+            if (trueColour && i < cellFg!.Length && i < cellBg!.Length)
+            {
+                rawFg = cellFg[i];
+                rawBg = cellBg[i];
+            }
+
+            // Skip unchanged cells — colour is part of "unchanged" now.
+            if (!fullRedraw && _prevScreen![i] == cell
+                && (!trueColour || (_prevFg![i] == rawFg && _prevBg![i] == rawBg)))
                 continue;
 
             int ch = cell & 0xFF;
-            int fg = (cell >> 16) & 0x7F; // 7 bits for fg color index
-            int bg = (cell >> 24) & 0xFF;
+            int fgColor, bgColor;
 
-            // Blink attribute (bit 7 of legacy attr = bit 15 of packed cell)
-            if ((cell & 0x8000) != 0)
+            if (trueColour)
             {
-                bg &= 0x07; // Strip leaked blink bit from background
-                if (!_cursorBlinkOn)
-                    fg = bg; // Hide text during blink-off phase
+                fgColor = unchecked((int)(0xFF000000u | (uint)(rawFg & 0x00FFFFFF)));
+                bgColor = unchecked((int)(0xFF000000u | (uint)(rawBg & 0x00FFFFFF)));
+                // Blink-off hides the text by painting it in its own background.
+                if ((cell & 0x8000) != 0 && !_textBlinkOn)
+                    fgColor = bgColor;
+            }
+            else
+            {
+                // Legacy 16-colour path, kept for any caller that has no colour arrays.
+                int fg = (cell >> 16) & 0x7F; // 7 bits for fg color index
+                int bg = (cell >> 24) & 0xFF;
+
+                // Blink attribute (bit 7 of legacy attr = bit 15 of packed cell)
+                // Uses _textBlinkOn (266ms cycle) separate from cursor blink (133ms)
+                if ((cell & 0x8000) != 0)
+                {
+                    bg &= 0x07; // Strip leaked blink bit from background
+                    if (!_textBlinkOn)
+                        fg = bg; // Hide text during blink-off phase
+                }
+
+                // Clamp to palette range
+                if (fg >= 16) fg &= 0x0F;
+                if (bg >= 16) bg &= 0x0F;
+                fgColor = _paletteArgb[fg];
+                bgColor = _paletteArgb[bg];
             }
 
-            // Clamp to palette range
-            if (fg >= 16) fg &= 0x0F;
-            if (bg >= 16) bg &= 0x0F;
+            int cellCol = i % _cols;
+            int cellRow = i / _cols;
+            int cellX = cellCol * FontWidth;
+            int cellY = cellRow * _fontDataHeight;
+            if (cellRow < minRow) minRow = cellRow;
+            if (cellRow > maxRow) maxRow = cellRow;
 
-            int cellX = (i % _cols) * FontWidth;
-            int cellY = (i / _cols) * _fontDataHeight;
-
-            int[] glyph = GetOrCreateGlyph(ch, fg, bg);
+            bool isUnderlay = IsCellInUnderlayRegion(cellCol, cellRow);
+            int[] glyph = GetOrCreateGlyph(ch, fgColor, bgColor, isUnderlay);
             BlitGlyph(_pixels, stride, cellX, cellY, glyph);
 
-            // Draw underline if ESC[4m attribute is set (bit 23 of packed cell)
-            if ((cell & 0x800000) != 0)
+            // Draw underline for detected URLs only (matches Android behavior).
+            // ESC[4m underline data is tracked in cells but not rendered,
+            // since most BBSes send underline codes that were historically ignored.
+            if (IsCellInUrl(cellRow, cellCol))
             {
-                int fgColor = _paletteArgb[fg];
                 // Position at ~90% down the cell (matches Android), row 14 of 16
                 int underlineY = cellY + _fontDataHeight - 2;
                 int dstOffset = underlineY * stride + cellX;
@@ -442,12 +684,31 @@ public class TerminalCanvas : FrameworkElement
             }
         }
 
-        _bitmap.WritePixels(new Int32Rect(0, 0, bmpW, bmpH), _pixels, bmpW * 4, 0);
+        // Upload only the rows that changed
+        if (maxRow >= 0)
+        {
+            int y0 = minRow * _fontDataHeight;
+            int rowsHeight = Math.Min((maxRow - minRow + 1) * _fontDataHeight, bmpH - y0);
+            if (rowsHeight > 0)
+                _bitmap.WritePixels(new Int32Rect(0, y0, bmpW, rowsHeight), _pixels, bmpW * 4, 0, y0);
+        }
 
         // Save current screen for next dirty check
         if (_prevScreen == null || _prevScreen.Length != cellCount)
             _prevScreen = new int[cellCount];
         Array.Copy(screenBuffer, _prevScreen, Math.Min(cellCount, screenBuffer.Length));
+        if (trueColour)
+        {
+            if (_prevFg == null || _prevFg.Length != cellCount) _prevFg = new int[cellCount];
+            if (_prevBg == null || _prevBg.Length != cellCount) _prevBg = new int[cellCount];
+            Array.Copy(cellFg!, _prevFg, Math.Min(cellCount, cellFg!.Length));
+            Array.Copy(cellBg!, _prevBg, Math.Min(cellCount, cellBg!.Length));
+        }
+        else
+        {
+            _prevFg = null;
+            _prevBg = null;
+        }
     }
 
     /// <summary>
@@ -466,6 +727,8 @@ public class TerminalCanvas : FrameworkElement
                 _sixelBitmap = null;
                 _hasSixelData = false;
             }
+            // Clears native's changed flag for the now-empty layer, so the poll loop stops queueing redraws
+            NativeBridge.syncterm_copy_sixel_pixels(IntPtr.Zero, 0, 0, 0, 0, out _, out _, out _, out _, out _, out _);
             return;
         }
 
@@ -476,22 +739,47 @@ public class TerminalCanvas : FrameworkElement
         NativeBridge.syncterm_get_sixel_dimensions(out int pw, out int ph);
         if (pw <= 0 || ph <= 0) return;
 
-        int totalPixels = pw * ph;
-        int[] pixelData = new int[totalPixels];
-        int written = NativeBridge.syncterm_get_sixel_buffer(pixelData, totalPixels);
-        if (written <= 0) return;
-
-        // Create or resize bitmap
-        if (_sixelBitmap == null || _sixelWidth != pw || _sixelHeight != ph)
+        // Native copies straight into the bitmap's back buffer, and only the rectangle that changed since the
+        // last copy. A new or re-sized bitmap takes the whole layer. Two tries: the layer can grow between the
+        // size check and the copy, which reports the new size instead of copying.
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            _sixelBitmap = new WriteableBitmap(pw, ph, 96, 96, PixelFormats.Bgra32, null);
-            _sixelWidth = pw;
-            _sixelHeight = ph;
-        }
+            bool full = false;
+            if (_sixelBitmap == null || _sixelWidth != pw || _sixelHeight != ph)
+            {
+                _sixelBitmap = new WriteableBitmap(pw, ph, 96, 96, PixelFormats.Bgra32, null);
+                _sixelWidth = pw;
+                _sixelHeight = ph;
+                full = true;
+            }
 
-        // ARGB packed ints match WPF's Bgra32 on little-endian (0xAARRGGBB → bytes B,G,R,A)
-        _sixelBitmap.WritePixels(new Int32Rect(0, 0, pw, ph), pixelData, pw * 4, 0);
-        _hasSixelData = true;
+            int copied;
+            _sixelBitmap.Lock();
+            try
+            {
+                // ARGB packed ints match WPF's Bgra32 on little-endian (0xAARRGGBB -> bytes B,G,R,A)
+                copied = NativeBridge.syncterm_copy_sixel_pixels(_sixelBitmap.BackBuffer, pw, ph,
+                    _sixelBitmap.BackBufferStride / 4, full ? 1 : 0,
+                    out int x, out int y, out int w, out int h, out int bw, out int bh);
+                if (copied > 0)
+                    _sixelBitmap.AddDirtyRect(new Int32Rect(x, y, w, h));
+                pw = bw;
+                ph = bh;
+            }
+            finally
+            {
+                _sixelBitmap.Unlock();
+            }
+
+            if (copied >= 0)
+            {
+                if (copied > 0)
+                    _hasSixelData = true;
+                return;
+            }
+            if (pw <= 0 || ph <= 0)
+                return;
+        }
     }
 
     /// <summary>
@@ -513,14 +801,27 @@ public class TerminalCanvas : FrameworkElement
         _glyphCache.Clear();
     }
 
-    private int[] GetOrCreateGlyph(int ch, int fg, int bg)
+    /// <param name="fgColor">Fully-opaque ARGB foreground, already resolved (true colour or
+    /// palette). Was a 0-15 palette index before true-colour support.</param>
+    /// <param name="bgColor">Fully-opaque ARGB background; ignored when transparentBg.</param>
+    private int[] GetOrCreateGlyph(int ch, int fgColor, int bgColor, bool transparentBg = false)
     {
-        int key = (ch << 16) | (fg << 8) | bg;
+        if (transparentBg) bgColor = 0;
+        // 8 bits of char + 24 bits each of fg and bg + the transparency flag = 57 bits, so the
+        // key has to be a long now; the old int key could only hold 4-bit colour indices.
+        long key = ((long)(ch & 0xFF) << 49)
+                 | ((long)(fgColor & 0x00FFFFFF) << 25)
+                 | ((long)(bgColor & 0x00FFFFFF) << 1)
+                 | (transparentBg ? 1L : 0L);
         if (_glyphCache.TryGetValue(key, out var cached))
             return cached;
 
-        int fgColor = _paletteArgb[fg];
-        int bgColor = _paletteArgb[bg];
+        // With true colour the key space is effectively unbounded (a gradient can mint one entry
+        // per cell), so bound the cache. Dropping it wholesale is fine — it refills from the
+        // font data on the next frame and costs one redraw.
+        if (_glyphCache.Count >= GlyphCacheLimit)
+            _glyphCache.Clear();
+
         var glyph = new int[FontWidth * _fontDataHeight];
 
         if (_fontData != null && ch < 256)
@@ -560,20 +861,43 @@ public class TerminalCanvas : FrameworkElement
 
     protected override void OnRender(DrawingContext dc)
     {
-        // Fill background black
-        dc.DrawRectangle(Brushes.Black, null, new Rect(0, 0, ActualWidth, ActualHeight));
+        // Fill background black (transparent when bg underlay active so XAML bg image shows through).
+        // The transparent fill still counts toward the content bounds, so a CRT effect's input always
+        // spans the whole element and its PictureRect fractions line up either way.
+        dc.DrawRectangle(_bgActive ? Brushes.Transparent : Brushes.Black, null, new Rect(0, 0, ActualWidth, ActualHeight));
+
+        var renderRect = GetBbsScreenRect();
+        if (renderRect != _lastRenderRect)
+        {
+            _lastRenderRect = renderRect;
+            RenderRectChanged?.Invoke(this, EventArgs.Empty);
+        }
 
         if (_bitmap != null)
         {
-            // Scale uniformly to fill available space without squishing
-            double scaleX = ActualWidth / _bitmap.PixelWidth;
-            double scaleY = ActualHeight / _bitmap.PixelHeight;
-            double scale = Math.Min(scaleX, scaleY);
-            double renderW = _bitmap.PixelWidth * scale;
-            double renderH = _bitmap.PixelHeight * scale;
+            // Fit the picture at its effective aspect (natural, or forced for C64 modes)
+            var (offsetX, renderW, renderH, scaleX, scaleY) = ComputeRenderRect();
 
-            // Center horizontally if height-limited (e.g. window can't grow enough)
-            double offsetX = (ActualWidth - renderW) / 2;
+            // Tile underlay layer — drawn BEHIND terminal text, ON TOP of bg image
+            // Hidden during scrollback (tiles are part of live display, not history)
+            if (_tileActive && _tileBitmap != null && _scrollOffset == 0)
+            {
+                if (_tileBitmapDirty)
+                    FlushTileBitmap();
+                double cellW = FontWidth * scaleX;
+                double cellH = _fontDataHeight * scaleY;
+                double tileLeft = offsetX + (_tileCol1 - 1) * cellW;
+                double tileTop = (_tileRow1 - 1) * cellH;
+                double tileRenderW = (_tileCol2 - _tileCol1 + 1) * cellW;
+                double tileRenderH = (_tileRow2 - _tileRow1 + 1) * cellH;
+                if (_tileOpacity < 1.0)
+                    dc.PushOpacity(_tileOpacity);
+                dc.DrawImage(_tileBitmap, new Rect(tileLeft, tileTop, tileRenderW, tileRenderH));
+                if (_tileOpacity < 1.0)
+                    dc.Pop();
+            }
+
+            // Terminal text bitmap (cells in underlay regions have transparent bg)
             dc.DrawImage(_bitmap, new Rect(offsetX, 0, renderW, renderH));
 
             // Sixel overlay — scale proportionally to match terminal bitmap
@@ -603,58 +927,46 @@ public class TerminalCanvas : FrameworkElement
                 dc.DrawText(indicatorText, new Point(textX, 2));
             }
 
-            // Draw cursor overlay — style depends on cursor type:
-            //   _SOLIDCURSOR (1): full cell block (message editors)
-            //   _NORMALCURSOR (2): bottom 2 scanlines underline (default)
-            // Only visible when screen idle (no data flowing), blink is on, and not scrolled back
-            bool screenIdle = (DateTime.UtcNow - _lastScreenUpdateTime).TotalMilliseconds > CursorIdleThresholdMs;
-            if (_cursorVisible && _cursorBlinkOn && screenIdle && _scrollOffset == 0 &&
-                _cursorX >= 1 && _cursorX <= _cols &&
-                _cursorY >= 1 && _cursorY <= _rows)
+            // Draw cursor overlay — scanline-based matching SyncTERM bitmap_con.c.
+            // No idle threshold: cursor drawn every frame when visible.
+            // Steady cursor (_cursorBlinks=false) skips blink phase — always visible.
+            bool showCursor = _cursorVisible && _scrollOffset == 0
+                && _cursorStart <= _cursorEnd  // curs_start > curs_end means hidden
+                && (_cursorBlinkOn || !_cursorBlinks)
+                && _cursorX >= 1 && _cursorX <= _cols
+                && _cursorY >= 1 && _cursorY <= _rows;
+            if (showCursor)
             {
-                double cellW = (double)FontWidth * scale;
-                double cellH = (double)_fontDataHeight * scale;
+                double cellW = (double)FontWidth * scaleX;
+                double cellH = (double)_fontDataHeight * scaleY;
                 double cx = offsetX + (_cursorX - 1) * cellW;
 
-                double cursorH, cy;
-                if (_cursorType == CursorTypeSolid)
-                {
-                    // Full block cursor
-                    cursorH = cellH;
-                    cy = (_cursorY - 1) * cellH;
-                }
-                else
-                {
-                    // Normal underline cursor: bottom 2 scanlines
-                    cursorH = Math.Max(cellH * 2.0 / 16.0, 1);
-                    cy = (_cursorY - 1) * cellH + cellH - cursorH;
-                }
+                // Scanline-based cursor: spans from curs_start to curs_end+1 within cell.
+                // Clamp to the cell: curs_start/curs_end are scanlines relative to the
+                // CURRENT cell height, and a value carried over from a taller cell (the
+                // 14/15 VGA underline landing in an 8-pixel PETSCII cell) would otherwise
+                // paint the cursor a whole row below the character it belongs to. Native
+                // now re-derives these per mode; this keeps the renderer honest regardless.
+                int lastScan = Math.Max(_fontDataHeight, 1) - 1;
+                int cursStart = Math.Clamp(_cursorStart, 0, lastScan);
+                int cursEnd = Math.Clamp(_cursorEnd, cursStart, lastScan);
+                double top = (_cursorY - 1) * cellH + (cursStart * cellH / _fontDataHeight);
+                double bot = (_cursorY - 1) * cellH + ((cursEnd + 1) * cellH / _fontDataHeight);
+                double cursorH = Math.Max(bot - top, 1);
 
-                // Use the foreground color of the character at cursor position
-                int fgColorArgb = _paletteArgb[7]; // fallback: light gray
-                if (_lastScreenBuffer != null)
-                {
-                    int idx = (_cursorY - 1) * _cols + (_cursorX - 1);
-                    if (idx >= 0 && idx < _lastScreenBuffer.Length)
-                    {
-                        int fgIdx = NativeBridge.UnpackFg(_lastScreenBuffer[idx]) & 0x0F;
-                        if (fgIdx >= 0 && fgIdx < 16)
-                            fgColorArgb = _paletteArgb[fgIdx];
-                    }
-                }
-                var cursorBrush = new SolidColorBrush(Color.FromArgb(
-                    (byte)((fgColorArgb >> 24) & 0xFF),
-                    (byte)((fgColorArgb >> 16) & 0xFF),
-                    (byte)((fgColorArgb >> 8) & 0xFF),
-                    (byte)(fgColorArgb & 0xFF)));
-                dc.DrawRectangle(cursorBrush, null, new Rect(cx, cy, cellW, cursorH));
+                // Use resolved ciolib_fg RGB color for cursor — matches color_value(ciolib_fg) in bitmap_con.c
+                var cursorBrush = new SolidColorBrush(Color.FromRgb(
+                    (byte)((_ciolibFg >> 16) & 0xFF),
+                    (byte)((_ciolibFg >> 8) & 0xFF),
+                    (byte)(_ciolibFg & 0xFF)));
+                dc.DrawRectangle(cursorBrush, null, new Rect(cx, top, cellW, cursorH));
             }
 
             // Draw selection overlay
             if (_isSelecting && _selMinCol >= 0)
             {
-                double cellW = (double)FontWidth * scale;
-                double cellH = (double)_fontDataHeight * scale;
+                double cellW = (double)FontWidth * scaleX;
+                double cellH = (double)_fontDataHeight * scaleY;
                 double x1 = offsetX + _selMinCol * cellW;
                 double y1 = _selMinRow * cellH;
                 double x2 = offsetX + (_selMaxCol + 1) * cellW;
@@ -669,17 +981,101 @@ public class TerminalCanvas : FrameworkElement
     {
         double bitmapW = _cols * FontWidth;
         double bitmapH = _rows * (_fontData != null ? _fontDataHeight : FontHeight);
+        // Measure at the effective aspect so a forced (C64) aspect reserves the right height
+        double aspect = EffectiveAspect(bitmapW, bitmapH);
+        bitmapH = bitmapW / aspect;
 
-        // If we have a finite available width, scale proportionally
-        if (!double.IsInfinity(availableSize.Width) && availableSize.Width > 0)
-        {
-            double scale = availableSize.Width / bitmapW;
-            double h = bitmapH * scale;
-            return new Size(availableSize.Width, h);
-        }
+        // Scale uniformly to fit within available space (both width and height)
+        double scaleX = !double.IsInfinity(availableSize.Width) && availableSize.Width > 0
+            ? availableSize.Width / bitmapW : 1.0;
+        double scaleY = !double.IsInfinity(availableSize.Height) && availableSize.Height > 0
+            ? availableSize.Height / bitmapH : double.MaxValue;
+        double scale = Math.Min(scaleX, scaleY);
 
-        return new Size(bitmapW, bitmapH);
+        double w = Math.Ceiling(bitmapW * scale);
+        double h = Math.Ceiling(bitmapH * scale);
+        return new Size(w, h);
     }
+
+    // ================================================================
+    // Physical key reports (CSI = 1 h / CSI = 2 h)
+    // ================================================================
+    // SyncTERM's physical key protocol: a door (SyncDoom and the other termgfx games) turns it on and then gets
+    // a press and a release report per physical key, so held keys and several keys at once work. The raw scancodes
+    // are read from the thread's message pump because WPF's KeyEventArgs doesn't expose them and the window's
+    // PreviewKeyUp swallows Alt releases. Presses count only while this canvas has keyboard focus in the active
+    // window; releases always go through (native drops releases the board never saw pressed) so a key can't stick.
+
+    private const int WM_KEYDOWN = 0x0100;
+    private const int WM_KEYUP = 0x0101;
+    private const int WM_SYSKEYDOWN = 0x0104;
+    private const int WM_SYSKEYUP = 0x0105;
+
+    private Window? _keyWindow;
+    private bool _physicalKeysAttached;
+
+    private void AttachPhysicalKeys()
+    {
+        if (_physicalKeysAttached)
+            return;
+        _physicalKeysAttached = true;
+        System.Windows.Interop.ComponentDispatcher.ThreadPreprocessMessage += OnThreadPreprocessMessage;
+        _keyWindow = Window.GetWindow(this);
+        if (_keyWindow != null)
+            _keyWindow.Deactivated += OnKeyWindowDeactivated;
+    }
+
+    private void DetachPhysicalKeys()
+    {
+        if (!_physicalKeysAttached)
+            return;
+        _physicalKeysAttached = false;
+        System.Windows.Interop.ComponentDispatcher.ThreadPreprocessMessage -= OnThreadPreprocessMessage;
+        if (_keyWindow != null)
+            _keyWindow.Deactivated -= OnKeyWindowDeactivated;
+        _keyWindow = null;
+        NativeBridge.syncterm_key_release_all();
+    }
+
+    private void OnThreadPreprocessMessage(ref System.Windows.Interop.MSG msg, ref bool handled)
+    {
+        bool pressed;
+        switch (msg.message)
+        {
+            case WM_KEYDOWN:
+            case WM_SYSKEYDOWN:
+                pressed = true;
+                break;
+            case WM_KEYUP:
+            case WM_SYSKEYUP:
+                pressed = false;
+                break;
+            default:
+                return;
+        }
+        if ((NativeBridge.syncterm_get_key_modes() & 1) == 0)
+            return;
+        if (pressed && !(IsKeyboardFocusWithin && _keyWindow is { IsActive: true }
+                         && PresentationSource.FromVisual(this) is System.Windows.Interop.HwndSource src
+                         && src.Handle == msg.hwnd))
+            return;
+
+        long lParam = msg.lParam.ToInt64();
+        NativeBridge.syncterm_key_event_win32((int)msg.wParam.ToInt64(), (int)((lParam >> 16) & 0xFF),
+            (int)((lParam >> 24) & 1), pressed ? 1 : 0);
+    }
+
+    private void OnKeyWindowDeactivated(object? sender, EventArgs e) => NativeBridge.syncterm_key_release_all();
+
+    protected override void OnLostKeyboardFocus(KeyboardFocusChangedEventArgs e)
+    {
+        base.OnLostKeyboardFocus(e);
+        if (!IsKeyboardFocusWithin)
+            NativeBridge.syncterm_key_release_all();
+    }
+
+    /// <summary>True while the board has asked for typed key bytes to stop (CSI = 2 h).</summary>
+    private static bool TranslatedKeysSuppressed => (NativeBridge.syncterm_get_key_modes() & 2) != 0;
 
     // ================================================================
     // Keyboard Input
@@ -687,6 +1083,15 @@ public class TerminalCanvas : FrameworkElement
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
+        // The board is reading physical key reports instead; the canvas's own shortcuts (paste, scrollback)
+        // would fire mid-game on Ctrl combinations, so they go quiet too.
+        if (TranslatedKeysSuppressed)
+        {
+            e.Handled = true;
+            base.OnPreviewKeyDown(e);
+            return;
+        }
+
         // Ctrl+C: copy selection if active, otherwise send ^C to terminal
         if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
         {
@@ -699,6 +1104,36 @@ public class TerminalCanvas : FrameworkElement
             }
         }
 
+        // Ctrl+V: paste clipboard as terminal input
+        if (e.Key == Key.V && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            try
+            {
+                var text = Clipboard.GetText();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    var bytes = PetsciiMode ? PetsciiFromText(text) : System.Text.Encoding.UTF8.GetBytes(text);
+                    if (_scrollOffset > 0) ReturnToLive();
+                    if (_isSelecting) CancelSelection();
+                    InputGenerated?.Invoke(bytes);
+                }
+            }
+            catch { /* clipboard may be locked */ }
+            e.Handled = true;
+            base.OnPreviewKeyDown(e);
+            return;
+        }
+
+        // Ctrl+Shift+A: select all terminal text. Plain Ctrl+A falls through and goes to the BBS as 0x01 --
+        // full-screen editors (Mystic's ANSI editor among them) use it, so the terminal must not eat it.
+        if (e.Key == Key.A && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            SelectAll();
+            e.Handled = true;
+            base.OnPreviewKeyDown(e);
+            return;
+        }
+
         // Escape cancels selection
         if (e.Key == Key.Escape && _isSelecting)
         {
@@ -708,7 +1143,20 @@ public class TerminalCanvas : FrameworkElement
             return;
         }
 
-        byte[]? sequence = MapKeyToSequence(e.Key, Keyboard.Modifiers);
+        // Ctrl+B: toggle scrollback buffer mode
+        if (e.Key == Key.B && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            ToggleScrollback();
+            e.Handled = true;
+            base.OnPreviewKeyDown(e);
+            return;
+        }
+
+        // With Alt held WPF reports Key.System and parks the real key in SystemKey
+        var pressedKey = e.Key == Key.System ? e.SystemKey : e.Key;
+        byte[]? sequence = PetsciiMode
+            ? MapKeyToPetscii(pressedKey, Keyboard.Modifiers)
+            : MapKeyToSequence(e.Key, Keyboard.Modifiers);
         if (sequence != null)
         {
             // Any terminal input returns to live view and cancels selection
@@ -724,11 +1172,22 @@ public class TerminalCanvas : FrameworkElement
 
     protected override void OnTextInput(TextCompositionEventArgs e)
     {
+        if (TranslatedKeysSuppressed)
+        {
+            e.Handled = true;
+            base.OnTextInput(e);
+            return;
+        }
         if (!string.IsNullOrEmpty(e.Text))
         {
             foreach (char c in e.Text)
             {
-                if (c >= 0x20 && c <= 0x7E)
+                if (PetsciiMode)
+                {
+                    if (PetsciiFromChar(c) is byte p)
+                        InputGenerated?.Invoke([p]);
+                }
+                else if (c >= 0x20 && c <= 0x7E)
                 {
                     InputGenerated?.Invoke([(byte)c]);
                 }
@@ -766,7 +1225,7 @@ public class TerminalCanvas : FrameworkElement
                 _prevScreen = null;
                 if (_lastScreenBuffer != null)
                 {
-                    RenderScreen(_lastScreenBuffer);
+                    RenderScreen(_lastScreenBuffer, _lastFg, _lastBg);
                     InvalidateVisual();
                 }
             }
@@ -775,6 +1234,29 @@ public class TerminalCanvas : FrameworkElement
 
         e.Handled = true;
         base.OnMouseWheel(e);
+    }
+
+    /// <summary>
+    /// Ctrl+B and View > Scrollback: back to the live screen if scrolled back, else half a screen up into history.
+    /// Once scrolled back the mouse wheel scrolls the history even when the board has mouse reporting on
+    /// (TerminalMouseRules.WheelToBoard). False when there is no history yet.
+    /// </summary>
+    public bool ToggleScrollback()
+    {
+        if (_scrollOffset > 0)
+        {
+            ReturnToLive();
+            return true;
+        }
+        var info = new int[4];
+        NativeBridge.syncterm_get_scrollback_info(info);
+        int max = info[0] - _rows;     // same limit as the mouse wheel
+        if (max <= 0)
+            return false;
+        _scrollOffset = Math.Min(Math.Max(1, _rows / 2), max);
+        RenderScrollback();
+        ScrollbackChanged?.Invoke(_scrollOffset);
+        return true;
     }
 
     /// <summary>
@@ -787,7 +1269,7 @@ public class TerminalCanvas : FrameworkElement
         _prevScreen = null;
         if (_lastScreenBuffer != null)
         {
-            RenderScreen(_lastScreenBuffer);
+            RenderScreen(_lastScreenBuffer, _lastFg, _lastBg);
             InvalidateVisual();
         }
         ScrollbackChanged?.Invoke(0);
@@ -833,13 +1315,19 @@ public class TerminalCanvas : FrameworkElement
         // going further back. For display, we need to reverse so oldest is at top.
         int bufSize = linesToRead * sbCols;
         var rawBuffer = new int[bufSize];
-        int cellsRead = NativeBridge.syncterm_get_scrollback_buffer(offset, linesToRead, rawBuffer, bufSize);
+        // Scrollback is stored natively as whole vmem_cells, so history keeps its true colours.
+        var rawFg = new int[bufSize];
+        var rawBg = new int[bufSize];
+        int cellsRead = NativeBridge.syncterm_get_scrollback_buffer_rgb(
+            offset, linesToRead, rawBuffer, rawFg, rawBg, bufSize);
         if (cellsRead <= 0) return;
 
         // Build a screen-sized buffer with the scrollback lines reversed
         // (native returns newest-first, but we want oldest-first for top-to-bottom display)
         int screenSize = _cols * _rows;
         var screenBuffer = new int[screenSize];
+        var screenFg = new int[screenSize];
+        var screenBg = new int[screenSize];
 
         for (int line = 0; line < linesToRead; line++)
         {
@@ -853,14 +1341,131 @@ public class TerminalCanvas : FrameworkElement
                 int srcIdx = srcLine * sbCols + col;
                 int dstIdx = displayLine * _cols + col;
                 if (srcIdx < rawBuffer.Length && dstIdx < screenBuffer.Length)
+                {
                     screenBuffer[dstIdx] = rawBuffer[srcIdx];
+                    screenFg[dstIdx] = rawFg[srcIdx];
+                    screenBg[dstIdx] = rawBg[srcIdx];
+                }
             }
         }
 
         // Force full redraw for scrollback
         _prevScreen = null;
-        RenderScreen(screenBuffer);
+        _prevFg = null;
+        _prevBg = null;
+        RenderScreen(screenBuffer, screenFg, screenBg);
         InvalidateVisual();
+    }
+
+    // ================================================================
+    // PETSCII (Commodore) keyboard translation
+    // ================================================================
+    //
+    // Codes follow SyncTERM's PETSCII key table (conio/petscii.c + term.c):
+    // cursor keys 17/29/145/157, HOME 19, CLR 147, DEL 20, INST 148,
+    // F1..F8 = 133..140 in the C64's odd/even layout, Shift+Return 141.
+    // Ctrl+1..8 / Ctrl+9 / Ctrl+0 and Alt(C=)+1..8 send the C64 colour
+    // and reverse-video control codes the real keyboard produces.
+
+    private static byte[]? MapKeyToPetscii(Key key, ModifierKeys modifiers)
+    {
+        if (modifiers == ModifierKeys.Control)
+        {
+            switch (key)
+            {
+                case Key.D1: return [144]; // Black
+                case Key.D2: return [5];   // White
+                case Key.D3: return [28];  // Red
+                case Key.D4: return [159]; // Cyan
+                case Key.D5: return [156]; // Purple
+                case Key.D6: return [30];  // Green
+                case Key.D7: return [31];  // Blue
+                case Key.D8: return [158]; // Yellow
+                case Key.D9: return [18];  // RVS on
+                case Key.D0: return [146]; // RVS off
+            }
+            if (key >= Key.A && key <= Key.Z)
+                return [(byte)(key - Key.A + 1)];
+            return null;
+        }
+        if (modifiers == ModifierKeys.Alt)
+        {
+            switch (key)
+            {
+                case Key.D1: return [129]; // Orange
+                case Key.D2: return [149]; // Brown
+                case Key.D3: return [150]; // Light Red
+                case Key.D4: return [151]; // Dark Grey
+                case Key.D5: return [152]; // Grey
+                case Key.D6: return [153]; // Light Green
+                case Key.D7: return [154]; // Light Blue
+                case Key.D8: return [155]; // Light Grey
+            }
+            return null;
+        }
+
+        bool shift = modifiers == ModifierKeys.Shift;
+        return key switch
+        {
+            Key.Up => [145],
+            Key.Down => [17],
+            Key.Left => [157],
+            Key.Right => [29],
+            Key.Home => shift ? [147] : [19],   // Shift+HOME = CLR on the C64
+            Key.End => [147],
+            Key.Insert => [148],
+            Key.Delete => [20],
+            Key.Back => [20],
+            Key.PageUp => [131],
+            Key.PageDown => [3],
+            Key.F1 => [133],
+            Key.F2 => [137],
+            Key.F3 => [134],
+            Key.F4 => [138],
+            Key.F5 => [135],
+            Key.F6 => [139],
+            Key.F7 => [136],
+            Key.F8 => [140],
+            Key.Enter => shift ? [141] : [13],
+            Key.Tab => [9],
+            Key.Escape => [27],
+            _ => null
+        };
+    }
+
+    /// <summary>
+    /// ASCII → PETSCII for typed text. PETSCII inverts letter case relative to ASCII
+    /// (0x41-0x5A shows lowercase in the lower/upper font, 0xC1-0xDA uppercase), digits
+    /// and most punctuation are shared, and a few ASCII symbols have no equivalent.
+    /// </summary>
+    private static byte? PetsciiFromChar(char c)
+    {
+        if (c >= 'a' && c <= 'z') return (byte)(c - 'a' + 0x41);
+        if (c >= 'A' && c <= 'Z') return (byte)(c - 'A' + 0xC1);
+        if (c >= 0x20 && c <= 0x5D) return (byte)c;   // space, digits, punctuation, [ \ ]
+        return c switch
+        {
+            '^' => 0x5E,        // up arrow
+            '_' => 0xA4,        // underline graphic
+            '£' => 0x5C,        // pound
+            'π' => 0xFF,        // pi
+            '\r' => 13,
+            '\n' => 13,
+            _ => null
+        };
+    }
+
+    private static byte[] PetsciiFromText(string text)
+    {
+        var list = new List<byte>(text.Length);
+        bool lastWasCr = false;
+        foreach (char c in text)
+        {
+            if (c == '\n' && lastWasCr) { lastWasCr = false; continue; }  // CRLF → one RETURN
+            lastWasCr = c == '\r';
+            if (PetsciiFromChar(c) is byte p) list.Add(p);
+        }
+        return list.ToArray();
     }
 
     private static byte[]? MapKeyToSequence(Key key, ModifierKeys modifiers)
@@ -951,6 +1556,16 @@ public class TerminalCanvas : FrameworkElement
             InvalidateVisual();
             e.Handled = true;
         }
+        else
+        {
+            // Show hand cursor when hovering over a URL
+            var pos = e.GetPosition(this);
+            var (col, row) = ScreenToCell(pos.X, pos.Y);
+            Cursor = (col >= 0 && IsCellInUrl(row, col)) ? Cursors.Hand : null;
+            // A board's OSC 8 link shows where it really goes, whatever its text says
+            string? linkTip = col >= 0 ? OscLinkAtCell(row, col) : null;
+            if (!Equals(ToolTip, linkTip)) ToolTip = linkTip;
+        }
         base.OnMouseMove(e);
     }
 
@@ -961,10 +1576,27 @@ public class TerminalCanvas : FrameworkElement
             _isDragging = false;
             ReleaseMouseCapture();
 
-            // If anchor == end (single click, no drag), cancel selection
+            // If anchor == end (single click, no drag), check for URL click
             if (_selAnchorCol == _selEndCol && _selAnchorRow == _selEndRow)
             {
+                int clickRow = _selAnchorRow;
+                int clickCol = _selAnchorCol;
                 CancelSelection();
+
+                // A board's OSC 8 link, else a URL in the text
+                var oscLink = OscLinkAtCell(clickRow, clickCol);
+                var url = oscLink == null ? GetUrlAtCell(clickRow, clickCol) : null;
+                if (oscLink != null)
+                    OpenBoardLink(oscLink);
+                else if (url != null)
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                    }
+                    catch { /* ignore launch failures */ }
+                }
+
                 // Re-focus for keyboard input
                 Focus();
             }
@@ -987,13 +1619,10 @@ public class TerminalCanvas : FrameworkElement
     {
         if (_bitmap == null) return (-1, -1);
 
-        double scaleX = ActualWidth / _bitmap.PixelWidth;
-        double scaleY = ActualHeight / _bitmap.PixelHeight;
-        double scale = Math.Min(scaleX, scaleY);
-        double offsetX = (ActualWidth - _bitmap.PixelWidth * scale) / 2;
+        var (offsetX, _, _, scaleX, scaleY) = ComputeRenderRect();
 
-        double cellW = FontWidth * scale;
-        double cellH = _fontDataHeight * scale;
+        double cellW = FontWidth * scaleX;
+        double cellH = _fontDataHeight * scaleY;
 
         int col = (int)((screenX - offsetX) / cellW);
         int row = (int)(screenY / cellH);
@@ -1055,7 +1684,7 @@ public class TerminalCanvas : FrameworkElement
         }
         else
         {
-            // Scrollback view: read from native
+            // Scrollback view: read from native scrollback buffer
             int lineCount = _selMaxRow - _selMinRow + 1;
             buffer = new int[lineCount * _cols];
             int offset = _scrollOffset - _selMinRow;
@@ -1085,6 +1714,13 @@ public class TerminalCanvas : FrameworkElement
         return sb.ToString();
     }
 
+    /// <summary>
+    /// The user's own "Hide Cursor" toggle from the terminal right-click menu. Separate from the
+    /// BBS-driven cursor state, which still wins: this only ever hides, never forces the cursor
+    /// on. Not persisted — it resets with each session, like the macOS client.
+    /// </summary>
+    public bool UserHideCursor { get; set; }
+
     public bool CopySelectionToClipboard()
     {
         string? text = GetSelectedText();
@@ -1099,5 +1735,544 @@ public class TerminalCanvas : FrameworkElement
         {
             return false;
         }
+    }
+
+    // ================================================================
+    // Background Image Underlay (TAP+ bgshow/bgset/bghide)
+    // ================================================================
+
+    public void SetBackgroundActive(bool active)
+    {
+        if (_bgActive == active) return;
+        _bgActive = active;
+        _prevScreen = null;
+        _glyphCache.Clear();
+        InvalidateVisual();
+    }
+
+    public void SetBackgroundRegion(int r1, int c1, int r2, int c2)
+    {
+        _bgRow1 = r1;
+        _bgCol1 = c1;
+        _bgRow2 = r2;
+        _bgCol2 = c2;
+        if (_bgActive)
+        {
+            _prevScreen = null;
+            _glyphCache.Clear();
+            InvalidateVisual();
+        }
+    }
+
+    // ================================================================
+    // Tile Atlas System (TAP+ tileset/tilemap/tile)
+    // ================================================================
+
+    public void SetTileAtlas(BitmapSource atlas, int spriteW, int spriteH)
+    {
+        // Convert atlas to BGRA32 pixel array for fast sprite blitting
+        var formatted = new FormatConvertedBitmap(atlas, PixelFormats.Bgra32, null, 0);
+        _tileAtlasWidth = formatted.PixelWidth;
+        _tileAtlasHeight = formatted.PixelHeight;
+        _tileAtlasPixels = new int[_tileAtlasWidth * _tileAtlasHeight];
+        formatted.CopyPixels(_tileAtlasPixels, _tileAtlasWidth * 4, 0);
+        _tileSpriteW = spriteW;
+        _tileSpriteH = spriteH;
+        _tileAtlasCols = _tileAtlasWidth / Math.Max(spriteW, 1);
+
+        // Auto-detect tile scale from sprite dimensions:
+        // 8x16 = 1x, 16x32 = 2x, 32x64 = 4x
+        if (spriteW >= 32 && spriteH >= 64)
+            _tileScale = 4;
+        else if (spriteW >= 16 && spriteH >= 32)
+            _tileScale = 2;
+        else
+            _tileScale = 1;
+    }
+
+    public void SetTileRegion(int r1, int c1, int r2, int c2)
+    {
+        _tileRow1 = r1;
+        _tileCol1 = c1;
+        _tileRow2 = r2;
+        _tileCol2 = c2;
+
+        int regionRows = r2 - r1 + 1;
+        int regionCols = c2 - c1 + 1;
+        _tileGrid = new int[regionRows, regionCols];
+        for (int r = 0; r < regionRows; r++)
+            for (int c = 0; c < regionCols; c++)
+                _tileGrid[r, c] = -1;
+
+        // Create tile bitmap covering the tile region at scaled resolution
+        int bmpW = regionCols * FontWidth * _tileScale;
+        int bmpH = regionRows * _fontDataHeight * _tileScale;
+        _tileBitmap = new WriteableBitmap(bmpW, bmpH, 96, 96, PixelFormats.Bgra32, null);
+        _tilePixels = new int[bmpW * bmpH]; // Initialized to 0 (transparent)
+        _tileBitmapDirty = false;
+        _tileActive = true;
+
+        _prevScreen = null;
+        _glyphCache.Clear();
+        InvalidateVisual();
+    }
+
+    public void SetTile(int row, int col, int spriteId)
+    {
+        if (_tileGrid == null || _tileAtlasPixels == null) return;
+
+        // Convert 1-based screen coords to 0-based tile grid coords
+        int gr = row - _tileRow1;
+        int gc = col - _tileCol1;
+        if (gr < 0 || gr >= _tileGrid.GetLength(0) || gc < 0 || gc >= _tileGrid.GetLength(1))
+            return;
+
+        _tileGrid[gr, gc] = spriteId;
+        BlitSpriteToTileBitmap(gr, gc, spriteId);
+        if (!_tileBatchMode) { _tileBitmapDirty = true; InvalidateVisual(); }
+    }
+
+    public void SetTileRow(int row, int startCol, int[] spriteIds)
+    {
+        if (_tileGrid == null || _tileAtlasPixels == null) return;
+
+        int gr = row - _tileRow1;
+        if (gr < 0 || gr >= _tileGrid.GetLength(0)) return;
+
+        for (int i = 0; i < spriteIds.Length; i++)
+        {
+            int gc = startCol - _tileCol1 + i;
+            if (gc < 0 || gc >= _tileGrid.GetLength(1)) continue;
+            _tileGrid[gr, gc] = spriteIds[i];
+            BlitSpriteToTileBitmap(gr, gc, spriteIds[i]);
+        }
+        if (!_tileBatchMode) { _tileBitmapDirty = true; InvalidateVisual(); }
+    }
+
+    public void FillTiles(int r1, int c1, int r2, int c2, int spriteId)
+    {
+        if (_tileGrid == null || _tileAtlasPixels == null) return;
+
+        for (int r = r1; r <= r2; r++)
+        {
+            int gr = r - _tileRow1;
+            if (gr < 0 || gr >= _tileGrid.GetLength(0)) continue;
+            for (int c = c1; c <= c2; c++)
+            {
+                int gc = c - _tileCol1;
+                if (gc < 0 || gc >= _tileGrid.GetLength(1)) continue;
+                _tileGrid[gr, gc] = spriteId;
+                BlitSpriteToTileBitmap(gr, gc, spriteId);
+            }
+        }
+        if (!_tileBatchMode) { _tileBitmapDirty = true; InvalidateVisual(); }
+    }
+
+    public void SetTileScale(int scale)
+    {
+        // Clamp to valid values: 1, 2, or 4
+        if (scale <= 1) _tileScale = 1;
+        else if (scale <= 2) _tileScale = 2;
+        else _tileScale = 4;
+
+        // Rebuild tile bitmap at new scale if active
+        if (_tileActive && _tileGrid != null)
+        {
+            RebuildTileBitmap();
+            InvalidateVisual();
+        }
+    }
+
+    public void SetTileOpacity(double opacity)
+    {
+        _tileOpacity = Math.Clamp(opacity, 0.0, 1.0);
+        if (_tileActive) InvalidateVisual();
+    }
+
+    public void TileBeginBatch()
+    {
+        _tileBatchMode = true;
+    }
+
+    public void TileEndBatch()
+    {
+        _tileBatchMode = false;
+        if (_tileActive && _tileGrid != null)
+        {
+            RebuildTileBitmap();
+            InvalidateVisual();
+        }
+    }
+
+    public void TileRle(int row, int startCol, int[] tokens)
+    {
+        if (_tileGrid == null || _tileAtlasPixels == null || tokens.Length < 2) return;
+
+        int gr = row - _tileRow1;
+        if (gr < 0 || gr >= _tileGrid.GetLength(0)) return;
+
+        int gc = startCol - _tileCol1;
+        int i = 0;
+        while (i < tokens.Length - 1)
+        {
+            int id = tokens[i];
+            int count = tokens[i + 1];
+            for (int n = 0; n < count; n++)
+            {
+                if (gc >= 0 && gc < _tileGrid.GetLength(1))
+                {
+                    _tileGrid[gr, gc] = id;
+                    BlitSpriteToTileBitmap(gr, gc, id);
+                }
+                gc++;
+            }
+            i += 2;
+        }
+        if (!_tileBatchMode) { _tileBitmapDirty = true; InvalidateVisual(); }
+    }
+
+    public void TileScroll(int dx, int dy)
+    {
+        if (_tileGrid == null) return;
+
+        int rows = _tileGrid.GetLength(0);
+        int cols = _tileGrid.GetLength(1);
+        var newGrid = new int[rows, cols];
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++)
+                newGrid[r, c] = -1;
+
+        for (int r = 0; r < rows; r++)
+        {
+            int srcR = r - dy;
+            if (srcR < 0 || srcR >= rows) continue;
+            for (int c = 0; c < cols; c++)
+            {
+                int srcC = c - dx;
+                if (srcC < 0 || srcC >= cols) continue;
+                newGrid[r, c] = _tileGrid[srcR, srcC];
+            }
+        }
+        Array.Copy(newGrid, _tileGrid, rows * cols);
+
+        // Re-blit all sprites to match the shifted grid
+        if (_tileAtlasPixels != null && _tilePixels != null)
+        {
+            // Clear pixel buffer first (scrolled-in edges should be empty)
+            Array.Clear(_tilePixels, 0, _tilePixels.Length);
+            for (int r = 0; r < rows; r++)
+                for (int c = 0; c < cols; c++)
+                    if (_tileGrid[r, c] >= 0)
+                        BlitSpriteToTileBitmap(r, c, _tileGrid[r, c]);
+        }
+
+        if (!_tileBatchMode) { _tileBitmapDirty = true; InvalidateVisual(); }
+    }
+
+    public void TileCopy(int srcRow, int srcCol, int dstRow, int dstCol, int width, int height)
+    {
+        if (_tileGrid == null) return;
+
+        int rows = _tileGrid.GetLength(0);
+        int cols = _tileGrid.GetLength(1);
+        int sr1 = srcRow - _tileRow1;
+        int sc1 = srcCol - _tileCol1;
+        int dr1 = dstRow - _tileRow1;
+        int dc1 = dstCol - _tileCol1;
+
+        // Copy to temp buffer to handle overlapping regions
+        var temp = new int[width * height];
+        for (int r = 0; r < height; r++)
+        {
+            for (int c = 0; c < width; c++)
+            {
+                int sr = sr1 + r, sc = sc1 + c;
+                temp[r * width + c] = (sr >= 0 && sr < rows && sc >= 0 && sc < cols)
+                    ? _tileGrid[sr, sc] : -1;
+            }
+        }
+        for (int r = 0; r < height; r++)
+        {
+            for (int c = 0; c < width; c++)
+            {
+                int dr = dr1 + r, dc = dc1 + c;
+                if (dr >= 0 && dr < rows && dc >= 0 && dc < cols)
+                {
+                    _tileGrid[dr, dc] = temp[r * width + c];
+                    BlitSpriteToTileBitmap(dr, dc, temp[r * width + c]);
+                }
+            }
+        }
+        if (!_tileBatchMode) { _tileBitmapDirty = true; InvalidateVisual(); }
+    }
+
+    public void TileSwap(int id1, int id2)
+    {
+        if (_tileGrid == null) return;
+
+        int rows = _tileGrid.GetLength(0);
+        int cols = _tileGrid.GetLength(1);
+        for (int r = 0; r < rows; r++)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                if (_tileGrid[r, c] == id1)
+                {
+                    _tileGrid[r, c] = id2;
+                    BlitSpriteToTileBitmap(r, c, id2);
+                }
+                else if (_tileGrid[r, c] == id2)
+                {
+                    _tileGrid[r, c] = id1;
+                    BlitSpriteToTileBitmap(r, c, id1);
+                }
+            }
+        }
+        if (!_tileBatchMode) { _tileBitmapDirty = true; InvalidateVisual(); }
+    }
+
+    public void ClearTiles()
+    {
+        _tileActive = false;
+        _tileOpacity = 1.0;
+        _tileScale = 1;
+        _tileBatchMode = false;
+        _tileGrid = null;
+        _tileBitmap = null;
+        _tilePixels = null;
+        _tileBitmapDirty = false;
+        _prevScreen = null;
+        _glyphCache.Clear();
+        InvalidateVisual();
+    }
+
+    private void BlitSpriteToTileBitmap(int gridRow, int gridCol, int spriteId)
+    {
+        if (_tileAtlasPixels == null || _tilePixels == null || spriteId < 0) return;
+
+        int spriteCol = spriteId % _tileAtlasCols;
+        int spriteRow = spriteId / _tileAtlasCols;
+        int srcX = spriteCol * _tileSpriteW;
+        int srcY = spriteRow * _tileSpriteH;
+
+        // Scaled cell dimensions for the tile bitmap
+        int cellW = FontWidth * _tileScale;
+        int cellH = _fontDataHeight * _tileScale;
+        int dstX = gridCol * cellW;
+        int dstY = gridRow * cellH;
+        int regionCols = (_tileCol2 - _tileCol1 + 1);
+        int tileBmpW = regionCols * cellW;
+
+        // Blit sprite pixels into tile bitmap, scaling if sprite size differs from scaled cell size
+        for (int y = 0; y < cellH; y++)
+        {
+            int sy = _tileSpriteH == cellH ? y : y * _tileSpriteH / cellH;
+            if (srcY + sy >= _tileAtlasHeight) break;
+
+            int dstOffset = (dstY + y) * tileBmpW + dstX;
+            int srcRowBase = (srcY + sy) * _tileAtlasWidth + srcX;
+
+            for (int x = 0; x < cellW; x++)
+            {
+                int sx = _tileSpriteW == cellW ? x : x * _tileSpriteW / cellW;
+                if (srcX + sx >= _tileAtlasWidth) break;
+
+                int srcIdx = srcRowBase + sx;
+                int dstIdx = dstOffset + x;
+                if (dstIdx < _tilePixels.Length && srcIdx < _tileAtlasPixels.Length)
+                    _tilePixels[dstIdx] = _tileAtlasPixels[srcIdx];
+            }
+        }
+    }
+
+    private void FlushTileBitmap()
+    {
+        if (_tileBitmap == null || _tilePixels == null) return;
+        int w = _tileBitmap.PixelWidth;
+        int h = _tileBitmap.PixelHeight;
+        _tileBitmap.WritePixels(new Int32Rect(0, 0, w, h), _tilePixels, w * 4, 0);
+        _tileBitmapDirty = false;
+    }
+
+    private void RebuildTileBitmap()
+    {
+        if (_tileGrid == null) return;
+        int regionRows = _tileGrid.GetLength(0);
+        int regionCols = _tileGrid.GetLength(1);
+        int bmpW = regionCols * FontWidth * _tileScale;
+        int bmpH = regionRows * _fontDataHeight * _tileScale;
+        _tileBitmap = new WriteableBitmap(bmpW, bmpH, 96, 96, PixelFormats.Bgra32, null);
+        _tilePixels = new int[bmpW * bmpH];
+
+        // Re-blit all sprites
+        if (_tileAtlasPixels != null)
+        {
+            for (int r = 0; r < regionRows; r++)
+                for (int c = 0; c < regionCols; c++)
+                    if (_tileGrid[r, c] >= 0)
+                        BlitSpriteToTileBitmap(r, c, _tileGrid[r, c]);
+        }
+        _tileBitmapDirty = true;
+    }
+
+    private bool IsCellInUnderlayRegion(int col, int row)
+    {
+        // col, row are 0-based
+        // During scrollback, no underlay regions (tiles/bg are live-only)
+        if (_scrollOffset > 0)
+            return false;
+        if (_tileActive && col >= _tileCol1 - 1 && col <= _tileCol2 - 1 &&
+            row >= _tileRow1 - 1 && row <= _tileRow2 - 1)
+            return true;
+        if (_bgActive && col >= _bgCol1 - 1 && col <= _bgCol2 - 1 &&
+            row >= _bgRow1 - 1 && row <= _bgRow2 - 1)
+            return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Scan screen buffer for URLs and cache their cell regions.
+    /// Called each frame before rendering. Matches Android TerminalView.detectUrls().
+    /// </summary>
+    private void DetectUrls(int[] screenBuffer)
+    {
+        _detectedUrls.Clear();
+
+        if (_cols <= 0 || _rows <= 0) return;
+
+        // Build text representation of screen, one row at a time (no newlines)
+        var sb = new StringBuilder(_cols * _rows);
+        int cellCount = Math.Min(screenBuffer.Length, _cols * _rows);
+        for (int i = 0; i < cellCount; i++)
+        {
+            int ch = screenBuffer[i] & 0xFF;
+            char mapped = ch < Cp437ToUnicode.Length ? Cp437ToUnicode[ch] : ' ';
+            sb.Append(mapped >= ' ' && mapped <= '~' ? mapped : ' ');
+        }
+
+        string screenText = sb.ToString();
+        foreach (Match match in UrlPattern.Matches(screenText))
+        {
+            int startIdx = match.Index;
+            int endIdx = startIdx + match.Length - 1;
+
+            int startRow = startIdx / _cols;
+            int startCol = startIdx % _cols;
+            int endRow = endIdx / _cols;
+            int endCol = endIdx % _cols;
+
+            _detectedUrls.Add(new UrlRegion(startRow, startCol, endRow, endCol));
+        }
+
+        // The board's OSC 8 links (native/osc_ext.c): underlined like a detected URL; hover shows the real address
+        _oscLinkMask = null;
+        if (_scrollOffset == 0 && OscExtras.LinksActive)
+        {
+            bool[]? mask = null;
+            for (int i = 0; i < cellCount; i++)
+            {
+                if (!OscExtras.IsLinkCell(i % _cols, i / _cols, screenBuffer[i] & 0xFF)) continue;
+                mask ??= new bool[cellCount];
+                mask[i] = true;
+            }
+            _oscLinkMask = mask;
+        }
+    }
+
+    /// <summary>Whether a 0-based cell of the live screen is part of a board's OSC 8 link.</summary>
+    internal bool IsOscLinkCell(int col, int row)
+    {
+        if (_scrollOffset > 0 || _oscLinkMask == null || col < 0 || row < 0 || col >= _cols) return false;
+        int i = row * _cols + col;
+        return i < _oscLinkMask.Length && _oscLinkMask[i];
+    }
+
+    /// <summary>The OSC 8 link under a 0-based cell of the live screen, or null.</summary>
+    private string? OscLinkAtCell(int row, int col)
+    {
+        if (!IsOscLinkCell(col, row) || _lastScreenBuffer == null) return null;
+        int i = row * _cols + col;
+        return i < _lastScreenBuffer.Length ? OscExtras.LinkAt(col, row, _lastScreenBuffer[i] & 0xFF) : null;
+    }
+
+    /// <summary>Opens a board's link straight away (sysop's call); the hover tooltip shows the real address first.</summary>
+    private static void OpenBoardLink(string url)
+    {
+        if (!OscExtras.IsAllowedUri(url)) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch { /* no handler for the scheme (telnet/ssh) or the launch failed */ }
+    }
+
+    /// <summary>
+    /// Check if a cell is part of a detected URL (0-based row/col).
+    /// </summary>
+    private bool IsCellInUrl(int row, int col)
+    {
+        if (IsOscLinkCell(col, row)) return true;
+        for (int i = 0; i < _detectedUrls.Count; i++)
+        {
+            var region = _detectedUrls[i];
+            if (region.StartRow == region.EndRow)
+            {
+                // Single row URL
+                if (row == region.StartRow && col >= region.StartCol && col <= region.EndCol)
+                    return true;
+            }
+            else
+            {
+                // Multi-row (wrapped) URL
+                if (row == region.StartRow && col >= region.StartCol) return true;
+                if (row == region.EndRow && col <= region.EndCol) return true;
+                if (row > region.StartRow && row < region.EndRow) return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Get the URL string at a given cell position, or null if no URL there.
+    /// </summary>
+    private string? GetUrlAtCell(int row, int col)
+    {
+        if (_lastScreenBuffer == null || _cols <= 0) return null;
+
+        for (int i = 0; i < _detectedUrls.Count; i++)
+        {
+            var region = _detectedUrls[i];
+            bool inUrl;
+            if (region.StartRow == region.EndRow)
+                inUrl = row == region.StartRow && col >= region.StartCol && col <= region.EndCol;
+            else
+            {
+                inUrl = (row == region.StartRow && col >= region.StartCol)
+                     || (row == region.EndRow && col <= region.EndCol)
+                     || (row > region.StartRow && row < region.EndRow);
+            }
+
+            if (!inUrl) continue;
+
+            // Extract the URL text from the screen buffer
+            int startIdx = region.StartRow * _cols + region.StartCol;
+            int endIdx = region.EndRow * _cols + region.EndCol;
+            int len = endIdx - startIdx + 1;
+            var sb = new StringBuilder(len);
+            for (int j = startIdx; j <= endIdx && j < _lastScreenBuffer.Length; j++)
+            {
+                int ch = _lastScreenBuffer[j] & 0xFF;
+                char mapped = ch < Cp437ToUnicode.Length ? Cp437ToUnicode[ch] : ' ';
+                sb.Append(mapped);
+            }
+
+            string url = sb.ToString().Trim();
+            // Ensure it has a scheme for Process.Start
+            if (url.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+                url = "https://" + url;
+            return url;
+        }
+
+        return null;
     }
 }

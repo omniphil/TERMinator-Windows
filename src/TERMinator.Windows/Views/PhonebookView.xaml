@@ -2,15 +2,18 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="clr-namespace:TERMinator.Windows.ViewModels"
+             xmlns:conv="clr-namespace:TERMinator.Windows.Converters"
              Background="{StaticResource BackgroundDarkBrush}">
 
     <UserControl.Resources>
-        <!-- Small tile: 129×98 image, font 10 -->
+        <conv:SnapshotPathToImageConverter x:Key="SnapshotConverter" />
+
+        <!-- Small tile: 129×97 (4:3) image, font 10 -->
         <DataTemplate x:Key="SmallTileTemplate">
             <StackPanel Width="129" HorizontalAlignment="Center">
-                <Image Width="129" Height="98"
-                       Source="{Binding SnapshotImagePath}"
-                       Stretch="UniformToFill"
+                <Image Width="129" Height="97"
+                       Source="{Binding SnapshotImagePath, Converter={StaticResource SnapshotConverter}}"
+                       Stretch="Fill"
                        RenderOptions.BitmapScalingMode="NearestNeighbor" />
                 <TextBlock Text="{Binding Name}"
                            Foreground="{StaticResource AccentGreenBrush}"
@@ -21,12 +24,12 @@
             </StackPanel>
         </DataTemplate>
 
-        <!-- Medium tile: 172×130 image, font 11 (default / current look) -->
+        <!-- Medium tile: 172×129 (4:3) image, font 11 (default / current look) -->
         <DataTemplate x:Key="MediumTileTemplate">
             <StackPanel Width="172" HorizontalAlignment="Center">
-                <Image Width="172" Height="130"
-                       Source="{Binding SnapshotImagePath}"
-                       Stretch="UniformToFill"
+                <Image Width="172" Height="129"
+                       Source="{Binding SnapshotImagePath, Converter={StaticResource SnapshotConverter}}"
+                       Stretch="Fill"
                        RenderOptions.BitmapScalingMode="NearestNeighbor" />
                 <TextBlock Text="{Binding Name}"
                            Foreground="{StaticResource AccentGreenBrush}"
@@ -37,12 +40,12 @@
             </StackPanel>
         </DataTemplate>
 
-        <!-- Large tile: 215×163 image, font 12 -->
+        <!-- Large tile: 216×162 (4:3) image, font 12. Snapshots are 16:10 pixel grids, stretched to 4:3 like the terminal -->
         <DataTemplate x:Key="LargeTileTemplate">
-            <StackPanel Width="215" HorizontalAlignment="Center">
-                <Image Width="215" Height="163"
-                       Source="{Binding SnapshotImagePath}"
-                       Stretch="UniformToFill"
+            <StackPanel Width="216" HorizontalAlignment="Center">
+                <Image Width="216" Height="162"
+                       Source="{Binding SnapshotImagePath, Converter={StaticResource SnapshotConverter}}"
+                       Stretch="Fill"
                        RenderOptions.BitmapScalingMode="NearestNeighbor" />
                 <TextBlock Text="{Binding Name}"
                            Foreground="{StaticResource AccentGreenBrush}"
@@ -108,9 +111,18 @@
                             <ContentPresenter />
                         </Border>
                         <ControlTemplate.Triggers>
+                            <!-- Hover: same amber border, lifted background and soft glow as the home Quick Connect tiles -->
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="tileBorder" Property="BorderBrush"
-                                        Value="{StaticResource BorderHighlightBrush}" />
+                                        Value="{StaticResource AccentAmberBrush}" />
+                                <Setter TargetName="tileBorder" Property="Background"
+                                        Value="{StaticResource BackgroundLightBrush}" />
+                                <Setter TargetName="tileBorder" Property="Effect">
+                                    <Setter.Value>
+                                        <DropShadowEffect Color="{StaticResource AccentAmber}"
+                                                          ShadowDepth="0" BlurRadius="18" Opacity="0.75" />
+                                    </Setter.Value>
+                                </Setter>
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
                                 <Setter TargetName="tileBorder" Property="BorderBrush"
@@ -139,9 +151,18 @@
                             <ContentPresenter />
                         </Border>
                         <ControlTemplate.Triggers>
+                            <!-- Hover: same amber border, lifted background and soft glow as the home Quick Connect tiles -->
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="tileBorder" Property="BorderBrush"
-                                        Value="{StaticResource BorderHighlightBrush}" />
+                                        Value="{StaticResource AccentAmberBrush}" />
+                                <Setter TargetName="tileBorder" Property="Background"
+                                        Value="{StaticResource BackgroundLightBrush}" />
+                                <Setter TargetName="tileBorder" Property="Effect">
+                                    <Setter.Value>
+                                        <DropShadowEffect Color="{StaticResource AccentAmber}"
+                                                          ShadowDepth="0" BlurRadius="18" Opacity="0.75" />
+                                    </Setter.Value>
+                                </Setter>
                             </Trigger>
                             <Trigger Property="IsSelected" Value="True">
                                 <Setter TargetName="tileBorder" Property="BorderBrush"
@@ -196,6 +217,10 @@
                         Command="{Binding ConnectToSelectedCommand}"
                         Style="{StaticResource AmberButton}"
                         FontWeight="Bold" />
+
+                <Button Content="{Binding SortButtonLabel}"
+                        Command="{Binding ToggleSortCommand}"
+                        Margin="6,0,0,0" />
             </StackPanel>
         </DockPanel>
 
@@ -211,12 +236,22 @@
                     HorizontalAlignment="Left" />
         </DockPanel>
 
+        <!-- Call log line for the selected board (above the bottom bar) -->
+        <TextBlock DockPanel.Dock="Bottom"
+                   Text="{Binding SelectedStatsText}"
+                   Foreground="{StaticResource TextSecondaryBrush}"
+                   FontFamily="{StaticResource MonoFont}"
+                   FontSize="12"
+                   TextTrimming="CharacterEllipsis"
+                   Margin="0,10,0,0" />
+
         <!-- Connection Tile Grid -->
         <ListBox x:Name="TileList"
                  ItemsSource="{Binding Connections}"
                  SelectedItem="{Binding SelectedConnection}"
                  MouseDoubleClick="TileList_MouseDoubleClick"
                  PreviewMouseLeftButtonDown="TileList_PreviewMouseLeftButtonDown"
+                 PreviewMouseLeftButtonUp="TileList_PreviewMouseLeftButtonUp"
                  PreviewMouseMove="TileList_PreviewMouseMove"
                  Drop="TileList_Drop"
                  DragOver="TileList_DragOver"

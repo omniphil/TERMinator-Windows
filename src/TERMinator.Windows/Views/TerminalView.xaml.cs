@@ -1,9 +1,10 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using LibVLCSharp.Shared;
@@ -16,21 +17,48 @@ namespace TERMinator.Windows.Views;
 
 public partial class TerminalView : UserControl
 {
+    private const int MaxImageChannels = 8;
+
     private readonly TerminalViewModel _viewModel;
     private readonly DispatcherTimer _statusTimer;
     private DateTime _connectTime;
     private int _lastLoggedCursorType = -1;
+#if DEBUG
     private int _screenUpdateCount;
     private int _dumpIndex;
-    private bool _imageActive;
-    private bool _imagePositionSet;
+#endif
+
+    // Multi-channel image overlays (channels 0-7)
+    private class ImageChannel
+    {
+        public bool Active;
+        public bool PositionSet;
+        public double Row = 1, Col = 1, CellW = 78, CellH = 23;
+        public Grid Container = null!;
+        public Image ImageControl = null!;
+    }
+    private readonly ImageChannel[] _imageChannels = new ImageChannel[MaxImageChannels];
+
+    // TERMinator:Pic slots (Rainwire's pictures, native/pic_bridge.c): eight of their own, separate from TAP+'s
+    // channels and not affected by its commands or its hide toggle
+    private const int MaxPicSlots = 8;
+    private class PicSlot
+    {
+        public bool Active;
+        public int Row1, Col1, Row2, Col2;   // 1-based cells, inclusive
+        public int PixelW, PixelH;           // the picture's own size, for the aspect fit
+        public Grid Container = null!;
+        public Image ImageControl = null!;
+    }
+    private readonly PicSlot[] _picSlots = new PicSlot[MaxPicSlots];
+
+    // Background underlay state
+    private bool _bgActive;
+    private double _bgRow = 1, _bgCol = 1, _bgCellW = 80, _bgCellH = 25;
+
     private bool _videoActive;
     private LibVLC? _libVLC;
     private LibVLCSharp.Shared.MediaPlayer? _mediaPlayer;
-    private double _imageRow = 1;
-    private double _imageCol = 1;
-    private double _imageCellW = 78;
-    private double _imageCellH = 23;
     private bool _logoActive;
     private double _logoRow = 1;
     private double _logoCol = 1;
@@ -44,6 +72,11 @@ public partial class TerminalView : UserControl
     private double _videoCellW = 78;
     private double _videoCellH = 23;
     private bool _tapPlusHidden;
+    private bool _scrollbackOverlayHidden;
+
+    // Modem lights: the byte counters seen at the last tick, and when RD / SD go dark again
+    private readonly DispatcherTimer _ledTimer;
+    private long _ledLastRx, _ledLastTx, _rxLitUntil, _txLitUntil;
 
     public event Action<int, int>? TerminalDimensionsChanged;
     public event Action? CancelConnectRequested;
@@ -57,6 +90,40 @@ public partial class TerminalView : UserControl
         InitializeComponent();
         _viewModel = viewModel;
         DataContext = _viewModel;
+
+        // Create 8 image channels dynamically and insert into OverlayGrid
+        // They go after BgContainer (index 0) and Terminal (index 1), before VideoContainer
+        for (int i = 0; i < MaxImageChannels; i++)
+        {
+            var img = new Image { Stretch = Stretch.Fill };
+            var container = new Grid
+            {
+                Background = Brushes.Transparent,
+                Visibility = Visibility.Collapsed,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top
+            };
+            container.Children.Add(img);
+            _imageChannels[i] = new ImageChannel { Container = container, ImageControl = img };
+            // Insert after Terminal (index 1), before VideoContainer
+            OverlayGrid.Children.Insert(2 + i, container);
+        }
+
+        // ...and 8 Pic slots right after them (above the text and TAP+'s images, below video and logo)
+        for (int i = 0; i < MaxPicSlots; i++)
+        {
+            var img = new Image { Stretch = Stretch.Fill };
+            var container = new Grid
+            {
+                Background = Brushes.Transparent,
+                Visibility = Visibility.Collapsed,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top
+            };
+            container.Children.Add(img);
+            _picSlots[i] = new PicSlot { Container = container, ImageControl = img };
+            OverlayGrid.Children.Insert(2 + MaxImageChannels + i, container);
+        }
 
         // Forward terminal dimension changes
         Terminal.TerminalDimensionsChanged += (cols, rows) =>
@@ -76,10 +143,21 @@ public partial class TerminalView : UserControl
 
         // Reposition overlays when the terminal resizes
         Terminal.SizeChanged += (_, _) => RepositionOverlays();
+        // Pic slots also follow the picture rect itself (a mode or aspect change that doesn't resize the control)
+        // (raised from inside OnRender, so the move waits for the render pass to finish)
+        Terminal.RenderRectChanged += (_, _) => Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(RepositionPics));
+
+        // Hide TAP+ overlays during scrollback (they're part of live display, not history)
+        Terminal.ScrollbackChanged += (offset) => SetScrollbackOverlayHidden(offset > 0);
 
         // Status bar update timer (1 second interval, like Android)
         _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _statusTimer.Tick += (_, _) => UpdateStatusBar();
+
+        // Modem lights flicker far faster than the status line updates
+        _ledTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(50) };
+        _ledTimer.Tick += (_, _) => UpdateModemLights();
+        ApplyModemLightsSetting();
 
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
@@ -88,6 +166,150 @@ public partial class TerminalView : UserControl
     public void FocusTerminal()
     {
         Terminal.Focus();
+    }
+
+    private DispatcherTimer? _toastTimer;
+
+    /// <summary>Shows a short notice over the bottom of the terminal for two seconds (12.62).</summary>
+    public void ShowToast(string message, double seconds = 2)
+    {
+        ToastText.Text = message;
+        ToastBorder.Visibility = Visibility.Visible;
+        _toastTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _toastTimer.Stop();
+        _toastTimer.Interval = TimeSpan.FromSeconds(seconds);
+        _toastTimer.Tick -= HideToast;
+        _toastTimer.Tick += HideToast;
+        _toastTimer.Start();
+    }
+
+    private void HideToast(object? sender, EventArgs e)
+    {
+        _toastTimer?.Stop();
+        ToastBorder.Visibility = Visibility.Collapsed;
+    }
+
+    // ================================================================
+    // CRT / scanline post-process
+    // ================================================================
+
+    private Effects.CrtShaderEffect? _crtEffect;
+    private CrtSettings? _crtSettings;
+    private DispatcherTimer? _crtAnimTimer;
+    private bool _crtSizeHooked;
+    private readonly Stopwatch _crtClock = new();
+
+    /// <summary>
+    /// Applies CRT settings to the live terminal. Safe to call at any time —
+    /// while connected the change shows on the very next frame.
+    /// Passing settings with <see cref="CrtSettings.Enabled"/> false (or a
+    /// machine without ps_3_0) removes the effect entirely, so there is no
+    /// cost when it is switched off.
+    /// </summary>
+    public void ApplyCrtSettings(CrtSettings? settings)
+    {
+        _crtSettings = settings;
+
+        if (settings == null || !settings.Enabled || !Effects.CrtShaderEffect.IsSupported)
+        {
+            Terminal.Effect = null;
+            _crtEffect = null;
+            StopCrtAnimation();
+            return;
+        }
+
+        if (_crtEffect == null)
+        {
+            _crtEffect = new Effects.CrtShaderEffect();
+            Terminal.Effect = _crtEffect;
+            if (!_crtSizeHooked)
+            {
+                Terminal.SizeChanged += OnCrtHostSizeChanged;
+                Terminal.RenderRectChanged += OnCrtPictureRectChanged;
+                _crtSizeHooked = true;
+            }
+        }
+
+        _crtEffect.ApplySettings(settings);
+
+        UpdateCrtGeometry();
+
+        if (Effects.CrtShaderEffect.IsAnimated(settings))
+            StartCrtAnimation();
+        else
+            StopCrtAnimation();
+    }
+
+    /// <summary>
+    /// Tears the effect off the canvas. Used as the recovery path when
+    /// applying CRT settings fails, so the terminal stays usable.
+    /// </summary>
+    public void DisableCrtEffect()
+    {
+        try
+        {
+            Terminal.Effect = null;
+            _crtEffect = null;
+            StopCrtAnimation();
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"CRT effect teardown failed: {ex}");
+        }
+    }
+
+    private void OnCrtHostSizeChanged(object sender, SizeChangedEventArgs e) => UpdateCrtGeometry();
+    private void OnCrtPictureRectChanged(object? sender, EventArgs e) => UpdateCrtGeometry();
+
+    /// <summary>
+    /// Feeds the shader the surface size in real device pixels. Scanline and
+    /// grille pitch are specified in output pixels so they stay crisp however
+    /// the window is sized or whatever the monitor DPI is.
+    /// </summary>
+    private void UpdateCrtGeometry()
+    {
+        if (_crtEffect == null || _crtSettings == null) return;
+
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double elW = Terminal.ActualWidth;
+        double elH = Terminal.ActualHeight;
+        double w = Math.Max(1.0, elW * dpi.DpiScaleX);
+        double h = Math.Max(1.0, elH * dpi.DpiScaleY);
+
+        // The tube covers the 4:3 (or forced-aspect) picture only, not the black
+        // letterbox bands beside or below it — same as Linux/macOS, which draw the
+        // CRT pass into the picture rect. A picture that fills the canvas gives
+        // (0,0,1,1), i.e. the old whole-element look.
+        var pic = Terminal.GetBbsScreenRect();
+        var frac = elW > 0 && elH > 0
+            ? new Rect(pic.X / elW, pic.Y / elH, pic.Width / elW, pic.Height / elH)
+            : new Rect(0, 0, 1, 1);
+
+        _crtEffect.SetOutputGeometry(w, h, frac, _crtSettings.ScanlinePitch);
+    }
+
+    /// <summary>Drives the shader's Time uniform for the animated effects.</summary>
+    private void StartCrtAnimation()
+    {
+        if (_crtAnimTimer != null) return;
+        _crtClock.Restart();
+        _crtAnimTimer = new DispatcherTimer(DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(33)
+        };
+        _crtAnimTimer.Tick += (_, _) =>
+        {
+            if (_crtEffect != null)
+                _crtEffect.Time = _crtClock.Elapsed.TotalSeconds;
+        };
+        _crtAnimTimer.Start();
+    }
+
+    private void StopCrtAnimation()
+    {
+        _crtAnimTimer?.Stop();
+        _crtAnimTimer = null;
+        _crtClock.Stop();
     }
 
     /// <summary>
@@ -100,14 +322,56 @@ public partial class TerminalView : UserControl
         _tapPlusHidden = hidden;
         if (hidden)
         {
-            ImageContainer.Visibility = Visibility.Collapsed;
+            BgContainer.Visibility = Visibility.Collapsed;
+            for (int i = 0; i < MaxImageChannels; i++)
+                _imageChannels[i].Container.Visibility = Visibility.Collapsed;
+            LogoContainer.Visibility = Visibility.Collapsed;
+            VideoContainer.Visibility = Visibility.Collapsed;
+            Visualizer.Hide();
+        }
+        else if (!_scrollbackOverlayHidden)
+        {
+            // Only restore if not currently in scrollback
+            if (_bgActive) BgContainer.Visibility = Visibility.Visible;
+            for (int i = 0; i < MaxImageChannels; i++)
+                if (_imageChannels[i].Active)
+                    _imageChannels[i].Container.Visibility = Visibility.Visible;
+            if (_logoActive) LogoContainer.Visibility = Visibility.Visible;
+            if (_videoActive) VideoContainer.Visibility = Visibility.Visible;
+            if (_vizActive)
+                ShowVisualizer(_vizRow, _vizCol, _vizCellW, _vizCellH, _vizStyle);
+        }
+    }
+
+    /// <summary>
+    /// Hide/show TAP+ overlays during scrollback without affecting the menu toggle state.
+    /// </summary>
+    private void SetScrollbackOverlayHidden(bool hidden)
+    {
+        if (_scrollbackOverlayHidden == hidden) return;
+        _scrollbackOverlayHidden = hidden;
+        // Pic slots go with the live screen too (whatever TAP+'s own toggle says)
+        for (int i = 0; i < MaxPicSlots; i++)
+            if (_picSlots[i].Active)
+                _picSlots[i].Container.Visibility = hidden ? Visibility.Collapsed : Visibility.Visible;
+        // Don't touch overlays if user has them hidden via menu
+        if (_tapPlusHidden) return;
+
+        if (hidden)
+        {
+            BgContainer.Visibility = Visibility.Collapsed;
+            for (int i = 0; i < MaxImageChannels; i++)
+                _imageChannels[i].Container.Visibility = Visibility.Collapsed;
             LogoContainer.Visibility = Visibility.Collapsed;
             VideoContainer.Visibility = Visibility.Collapsed;
             Visualizer.Hide();
         }
         else
         {
-            if (_imageActive) ImageContainer.Visibility = Visibility.Visible;
+            if (_bgActive) BgContainer.Visibility = Visibility.Visible;
+            for (int i = 0; i < MaxImageChannels; i++)
+                if (_imageChannels[i].Active)
+                    _imageChannels[i].Container.Visibility = Visibility.Visible;
             if (_logoActive) LogoContainer.Visibility = Visibility.Visible;
             if (_videoActive) VideoContainer.Visibility = Visibility.Visible;
             if (_vizActive)
@@ -126,8 +390,124 @@ public partial class TerminalView : UserControl
     public void ShowConnecting(string bbsName)
     {
         ConnectingText.Text = $"Connecting to {bbsName}...";
+        ResetConnectLog();
+        ConnectLogLines.Children.Clear();
+        ConnectStatusText.Text = string.Empty;
         ConnectingOverlay.Visibility = Visibility.Visible;
     }
+
+    private const int MaxConnectLogLines = 300;
+    private static readonly FontFamily ConnectLogFont = new("Consolas");
+    private static readonly Brush ConnectLogCommandBrush = FrozenBrush(0xFF, 0xAA, 0x00);
+    private static readonly Brush ConnectLogInfoBrush = FrozenBrush(0x55, 0xDD, 0x55);
+    private static readonly Brush ConnectLogSuccessBrush = FrozenBrush(0x33, 0xFF, 0x33);
+    private static readonly Brush ConnectLogErrorBrush = FrozenBrush(0xFF, 0x55, 0x55);
+
+    private static Brush FrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
+    // Lines type out one at a time, like terminal output, instead of appearing all at once
+    private readonly Queue<(string Text, Brush Brush)> _connectLogQueue = new();
+    private DispatcherTimer? _connectLogTimer;
+    private TextBlock? _connectLogTypingLine;
+    private string _connectLogTypingText = string.Empty;
+    private int _connectLogTypingPos;
+    private TaskCompletionSource? _connectLogTyped;
+
+    /// <summary>Queues a line for the connecting overlay's log; it types out after any lines ahead of it.</summary>
+    public void AppendConnectLog(string text, ConnectionTracer.LineKind kind)
+    {
+        var brush = kind switch
+        {
+            ConnectionTracer.LineKind.Command => ConnectLogCommandBrush,
+            ConnectionTracer.LineKind.Success => ConnectLogSuccessBrush,
+            ConnectionTracer.LineKind.Error => ConnectLogErrorBrush,
+            _ => ConnectLogInfoBrush
+        };
+        _connectLogQueue.Enqueue((kind == ConnectionTracer.LineKind.Command ? "> " + text : text, brush));
+
+        if (_connectLogTimer == null)
+        {
+            _connectLogTimer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(16) };
+            _connectLogTimer.Tick += (_, _) => TypeConnectLog();
+            _connectLogTimer.Start();
+        }
+    }
+
+    /// <summary>
+    /// Completes once every queued log line has finished typing, or after <paramref name="maxWait"/>, whichever comes
+    /// first. Lets a successful connect finish showing the log (ending on CONNECT) before the overlay closes.
+    /// </summary>
+    public Task WhenConnectLogTypedAsync(TimeSpan maxWait)
+    {
+        if (_connectLogTimer == null)
+            return Task.CompletedTask;
+        _connectLogTyped ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        return Task.WhenAny(_connectLogTyped.Task, Task.Delay(maxWait));
+    }
+
+    private void TypeConnectLog()
+    {
+        // A few characters per tick, faster when lines are backing up (SSH can report several at once)
+        int budget = 3 + _connectLogQueue.Count * 3;
+        while (budget > 0)
+        {
+            if (_connectLogTypingLine == null)
+            {
+                if (!_connectLogQueue.TryDequeue(out var next))
+                {
+                    StopConnectLogTyping();
+                    break;
+                }
+                _connectLogTypingText = next.Text;
+                _connectLogTypingPos = 0;
+                _connectLogTypingLine = new TextBlock
+                {
+                    FontFamily = ConnectLogFont,
+                    FontSize = 15,
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = next.Brush,
+                    Margin = new Thickness(0, 0, 0, 2)
+                };
+                ConnectLogLines.Children.Add(_connectLogTypingLine);
+                while (ConnectLogLines.Children.Count > MaxConnectLogLines)
+                    ConnectLogLines.Children.RemoveAt(0);
+            }
+
+            int take = Math.Min(budget, _connectLogTypingText.Length - _connectLogTypingPos);
+            _connectLogTypingPos += take;
+            budget -= take;
+
+            bool lineDone = _connectLogTypingPos >= _connectLogTypingText.Length;
+            _connectLogTypingLine.Text = _connectLogTypingText[.._connectLogTypingPos] + (lineDone ? string.Empty : "█");
+            if (lineDone)
+                _connectLogTypingLine = null;
+        }
+        ConnectLogScroll.ScrollToEnd();
+    }
+
+    private void StopConnectLogTyping()
+    {
+        _connectLogTimer?.Stop();
+        _connectLogTimer = null;
+        _connectLogTyped?.TrySetResult();
+        _connectLogTyped = null;
+    }
+
+    /// <summary>Drops any untyped lines and stops the typing (the overlay is being shown fresh or hidden).</summary>
+    private void ResetConnectLog()
+    {
+        _connectLogQueue.Clear();
+        _connectLogTypingLine = null;
+        StopConnectLogTyping();
+    }
+
+    /// <summary>The live status line under the log: current stage and how long it has been there.</summary>
+    public void SetConnectStatus(string text) => ConnectStatusText.Text = text;
 
     /// <summary>
     /// Hide the connecting overlay and start the status bar.
@@ -135,6 +515,7 @@ public partial class TerminalView : UserControl
     public void ShowConnected(SavedConnection connection)
     {
         ConnectingOverlay.Visibility = Visibility.Collapsed;
+        ResetConnectLog();
 
         // Set status bar fields
         string protocol = connection.Protocol.ToString().ToUpper();
@@ -148,6 +529,11 @@ public partial class TerminalView : UserControl
         StatusBytes.Text = "\u2191 0  \u2193 0";
 
         _statusTimer.Start();
+
+        _ledLastRx = _ledLastTx = 0;
+        _rxLitUntil = _txLitUntil = 0;
+        ApplyModemLightsSetting();
+        _ledTimer.Start();
     }
 
     /// <summary>
@@ -156,7 +542,10 @@ public partial class TerminalView : UserControl
     public void HideConnecting()
     {
         ConnectingOverlay.Visibility = Visibility.Collapsed;
+        ResetConnectLog();
         _statusTimer.Stop();
+        _ledTimer.Stop();
+        ModemPanel.AllOff();
         StatusName.Text = string.Empty;
         StatusTime.Text = string.Empty;
         StatusMode.Text = string.Empty;
@@ -185,6 +574,47 @@ public partial class TerminalView : UserControl
         return $"{bytes}B";
     }
 
+    /// <summary>Shows or hides the modem lights per the setting.</summary>
+    public void ApplyModemLightsSetting() =>
+        ModemPanel.Visibility = App.SettingsService.Settings.ShowModemLights ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>
+    /// One tick of the modem lights: RD / SD light when their byte counter moved (flickering while data flows, held
+    /// briefly after), CD and OH while connected, HS at 9600 bps and up (or full speed), TR and MR while a session is up.
+    /// </summary>
+    private void UpdateModemLights()
+    {
+        if (!_viewModel.IsConnected)
+        {
+            _ledTimer.Stop();
+            ModemPanel.AllOff();
+            return;
+        }
+        if (ModemPanel.Visibility != Visibility.Visible)
+            return;
+
+        var cm = _viewModel.ConnectionManager;
+        var (sent, received, _) = cm.GetConnectionStats();
+        long now = Environment.TickCount64;
+
+        bool rxMoved = received != _ledLastRx;
+        bool txMoved = sent != _ledLastTx;
+        _ledLastRx = received;
+        _ledLastTx = sent;
+        if (rxMoved)
+            _rxLitUntil = now + 90;
+        if (txMoved)
+            _txLitUntil = now + 90;
+
+        // A real RD light flickers with each burst, so skip the odd tick while data keeps coming
+        bool rd = rxMoved ? Random.Shared.Next(4) != 0 : now < _rxLitUntil;
+        bool sd = txMoved ? Random.Shared.Next(4) != 0 : now < _txLitUntil;
+
+        int bps = cm.EffectiveBaud;
+        bool highSpeed = bps == 0 || bps >= 9600;
+        ModemPanel.Set(hs: highSpeed, aa: false, cd: true, oh: true, rd: rd, sd: sd, tr: true, mr: true);
+    }
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         // Re-hook events that were unhooked in OnUnloaded
@@ -193,10 +623,12 @@ public partial class TerminalView : UserControl
         _viewModel.ScreenUpdatedEvent -= OnScreenUpdated;
         _viewModel.ConnectionManager.FontChanged -= OnFontChanged;
         _viewModel.TapPlusCommandReceived -= OnTapPlusCommand;
+        _viewModel.ConnectionManager.PicCommandReceived -= OnPicCommand;
         Terminal.InputGenerated += OnTerminalInput;
         _viewModel.ScreenUpdatedEvent += OnScreenUpdated;
         _viewModel.ConnectionManager.FontChanged += OnFontChanged;
         _viewModel.TapPlusCommandReceived += OnTapPlusCommand;
+        _viewModel.ConnectionManager.PicCommandReceived += OnPicCommand;
 
         FocusTerminal();
     }
@@ -206,6 +638,10 @@ public partial class TerminalView : UserControl
         if (_viewModel.IsConnected)
         {
             _viewModel.ConnectionManager.SendData(data);
+
+            // A keystroke or a key's escape sequence clicks; a paste arrives as one long run and doesn't
+            if (data.Length <= 8)
+                App.KeyClickService.Play(space: data.Length == 1 && data[0] == 0x20);
         }
     }
 
@@ -219,25 +655,33 @@ public partial class TerminalView : UserControl
         // Update screen
         int width = cm.ScreenWidth;
         int height = cm.ScreenHeight;
-        int cursorX = NativeBridge.syncterm_get_cursor_x();
-        int cursorY = NativeBridge.syncterm_get_cursor_y();
-        bool cursorVisible = NativeBridge.syncterm_is_cursor_visible() != 0;
-        int cursorType;
-        try { cursorType = NativeBridge.syncterm_get_cursor_type(); }
-        catch (EntryPointNotFoundException) { cursorType = 2; } // Default to normal cursor
+        int cursorX = cm.CursorX;
+        int cursorY = cm.CursorY;
+        // UserHideCursor is the right-click "Hide Cursor" toggle. ANDed in here rather than
+        // in the canvas so the BBS's own cursor state still wins when it hides it.
+        bool cursorVisible = cm.CursorVisible && !Terminal.UserHideCursor;
+        int cursorType = cm.CursorType;
+        int cursorStart = cm.CursorStart;
+        int cursorEnd = cm.CursorEnd;
+        int cursorBlinks = cm.CursorBlinks;
+        int ciolibFg = cm.CiolibFg;
 
         // Log cursor type changes for diagnostics
         if (cursorType != _lastLoggedCursorType)
         {
             string[] names = { "NOCURSOR", "SOLIDCURSOR", "NORMALCURSOR" };
             string name = cursorType >= 0 && cursorType <= 2 ? names[cursorType] : "?";
-            Debug.WriteLine($"TerminalView: cursor type changed to {name}({cursorType}), visible={cursorVisible}");
+            Debug.WriteLine($"TerminalView: cursor type changed to {name}({cursorType}), visible={cursorVisible} start={cursorStart} end={cursorEnd} blinks={cursorBlinks}");
             _lastLoggedCursorType = cursorType;
         }
 
-        Terminal.UpdateScreen(cm.ScreenBuffer, width, height, cursorX, cursorY, cursorVisible, cursorType);
+        Terminal.UpdateScreen(cm.ScreenBuffer, cm.ScreenFg, cm.ScreenBg, width, height,
+                              cursorX, cursorY, cursorVisible, cursorType,
+                              cursorStart, cursorEnd, cursorBlinks, ciolibFg);
 
-        // Dump raw screen data every 50 updates, keep last 10 rolling files
+#if DEBUG
+        // Dump raw screen data every 50 updates, keep last 10 rolling files (Debug builds only: two file
+        // writes per 50 redraws stall a graphics door)
         _screenUpdateCount++;
         if (_screenUpdateCount % 50 == 1)
         {
@@ -258,6 +702,7 @@ public partial class TerminalView : UserControl
             }
             catch { }
         }
+#endif
 
         Terminal.RefreshSixelOverlay();
     }
@@ -294,13 +739,13 @@ public partial class TerminalView : UserControl
                 int idx = row * width + col;
                 if (idx >= screenBuffer.Length) break;
                 int cell = screenBuffer[idx];
-                int ch = cell & 0xFF;
+                int ch2 = cell & 0xFF;
                 int attr = (cell >> 8) & 0xFF;
                 int fg = (cell >> 16) & 0x7F;
                 int bg = (cell >> 24) & 0xFF;
                 // Only dump non-space cells to keep output manageable
-                if (ch != 0x20 || fg != 0 || bg != 0)
-                    f.WriteLine($"  [{col:D2}] packed=0x{cell:X8} ch=0x{ch:X2} attr=0x{attr:X2} fg={fg} bg={bg}");
+                if (ch2 != 0x20 || fg != 0 || bg != 0)
+                    f.WriteLine($"  [{col:D2}] packed=0x{cell:X8} ch=0x{ch2:X2} attr=0x{attr:X2} fg={fg} bg={bg}");
             }
         }
     }
@@ -315,7 +760,7 @@ public partial class TerminalView : UserControl
     }
 
     // ================================================================
-    // TAP+ Media Commands (image/video overlays)
+    // TAP+ Media Commands (image/video/tile overlays)
     // ================================================================
 
     private void OnTapPlusCommand(string command)
@@ -327,21 +772,33 @@ public partial class TerminalView : UserControl
 
         switch (parts[0].ToLowerInvariant())
         {
+            // --- Multi-channel image overlays ---
             case "imgshow":
-                if (parts.Length >= 2) ShowImage(parts[1]);
+                if (parts.Length >= 2)
+                {
+                    int ch = parts.Length >= 3 && int.TryParse(parts[2], out int showCh) ? showCh : 0;
+                    if (ch >= 0 && ch < MaxImageChannels) ShowImage(parts[1], ch);
+                }
                 break;
             case "imghide":
-                HideImage();
+                {
+                    int ch = parts.Length >= 2 && int.TryParse(parts[1], out int hideCh) ? hideCh : 0;
+                    if (ch >= 0 && ch < MaxImageChannels) HideImage(ch);
+                }
                 break;
             case "imgmove":
                 if (parts.Length >= 3 &&
                     double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double imgRow) &&
                     double.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double imgCol))
                 {
-                    _imageRow = imgRow;
-                    _imageCol = imgCol;
-                    _imagePositionSet = true;
-                    UpdateImagePosition();
+                    int ch = parts.Length >= 4 && int.TryParse(parts[3], out int moveCh) ? moveCh : 0;
+                    if (ch >= 0 && ch < MaxImageChannels)
+                    {
+                        _imageChannels[ch].Row = imgRow;
+                        _imageChannels[ch].Col = imgCol;
+                        _imageChannels[ch].PositionSet = true;
+                        UpdateImagePosition(ch);
+                    }
                 }
                 break;
             case "imgresize":
@@ -349,28 +806,38 @@ public partial class TerminalView : UserControl
                     double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double imgW) &&
                     double.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double imgH))
                 {
-                    _imageCellW = imgW;
-                    _imageCellH = imgH;
-                    _imagePositionSet = true;
-                    UpdateImagePosition();
+                    int ch = parts.Length >= 4 && int.TryParse(parts[3], out int resizeCh) ? resizeCh : 0;
+                    if (ch >= 0 && ch < MaxImageChannels)
+                    {
+                        _imageChannels[ch].CellW = imgW;
+                        _imageChannels[ch].CellH = imgH;
+                        _imageChannels[ch].PositionSet = true;
+                        UpdateImagePosition(ch);
+                    }
                 }
                 break;
             case "imgset":
-                // Two-corner format: imgset;row1;col1;row2;col2
+                // Two-corner format: imgset;row1;col1;row2;col2[;channel]
                 if (parts.Length >= 5 &&
                     double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double sRow1) &&
                     double.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double sCol1) &&
                     double.TryParse(parts[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double sRow2) &&
                     double.TryParse(parts[4], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double sCol2))
                 {
-                    _imageRow = sRow1;
-                    _imageCol = sCol1;
-                    _imageCellW = sCol2 - sCol1 + 1;
-                    _imageCellH = sRow2 - sRow1 + 1;
-                    _imagePositionSet = true;
-                    UpdateImagePosition();
+                    int ch = parts.Length >= 6 && int.TryParse(parts[5], out int setCh) ? setCh : 0;
+                    if (ch >= 0 && ch < MaxImageChannels)
+                    {
+                        _imageChannels[ch].Row = sRow1;
+                        _imageChannels[ch].Col = sCol1;
+                        _imageChannels[ch].CellW = sCol2 - sCol1 + 1;
+                        _imageChannels[ch].CellH = sRow2 - sRow1 + 1;
+                        _imageChannels[ch].PositionSet = true;
+                        UpdateImagePosition(ch);
+                    }
                 }
                 break;
+
+            // --- Logo overlay (unchanged, separate from channels) ---
             case "logoshow":
                 if (parts.Length >= 2) ShowLogo(parts[1]);
                 break;
@@ -378,7 +845,6 @@ public partial class TerminalView : UserControl
                 HideLogo();
                 break;
             case "logoset":
-                // Two-corner format: logoset;row1;col1;row2;col2
                 if (parts.Length >= 5 &&
                     double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double lRow1) &&
                     double.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double lCol1) &&
@@ -392,6 +858,8 @@ public partial class TerminalView : UserControl
                     UpdateLogoPosition();
                 }
                 break;
+
+            // --- Video overlay ---
             case "seek":
                 if (parts.Length >= 2 && int.TryParse(parts[1], out int seekMs) && _videoActive && _mediaPlayer != null)
                 {
@@ -403,14 +871,23 @@ public partial class TerminalView : UserControl
                 if (parts.Length >= 2) TryPlayVideo(parts[1]);
                 break;
             case "stop":
-                HideImage();
-                HideVideo();
-                HideVisualizer();
+                if (parts.Length >= 2 && int.TryParse(parts[1], out int stopCh) && stopCh >= 0 && stopCh < MaxImageChannels)
+                {
+                    HideImage(stopCh);
+                }
+                else
+                {
+                    for (int i = 0; i < MaxImageChannels; i++) HideImage(i);
+                    HideVideo();
+                    HideVisualizer();
+                }
+                break;
+            case "stopall":
+                StopAllTapPlus();
                 break;
             case "video":
                 if (parts.Length >= 2 && parts[1] == "on")
                 {
-                    // Two-corner format: video;on;row1;col1;row2;col2
                     if (parts.Length >= 6 &&
                         double.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double vRow1) &&
                         double.TryParse(parts[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double vCol1) &&
@@ -440,7 +917,6 @@ public partial class TerminalView : UserControl
                 }
                 break;
             case "videoset":
-                // Two-corner format: videoset;row1;col1;row2;col2
                 if (parts.Length >= 5 &&
                     double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double vsRow1) &&
                     double.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double vsCol1) &&
@@ -454,10 +930,11 @@ public partial class TerminalView : UserControl
                     UpdateVideoPosition();
                 }
                 break;
+
+            // --- Visualizer ---
             case "visualizer":
                 if (parts.Length >= 2 && parts[1] == "on")
                 {
-                    // Two-corner format: visualizer;on;row1;col1;row2;col2[;style]
                     double vizRow = 1, vizCol = 1;
                     double vizW = Terminal.Columns, vizH = Terminal.Rows;
                     string vizStyle = "bars";
@@ -480,16 +957,473 @@ public partial class TerminalView : UserControl
                     HideVisualizer();
                 }
                 break;
+
+            // --- Background image underlay ---
+            case "bgshow":
+                if (parts.Length >= 2) ShowBackground(parts[1]);
+                break;
+            case "bgset":
+                if (parts.Length >= 5 &&
+                    double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double bgR1) &&
+                    double.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double bgC1) &&
+                    double.TryParse(parts[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double bgR2) &&
+                    double.TryParse(parts[4], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double bgC2))
+                {
+                    _bgRow = bgR1;
+                    _bgCol = bgC1;
+                    _bgCellW = bgC2 - bgC1 + 1;
+                    _bgCellH = bgR2 - bgR1 + 1;
+                    Terminal.SetBackgroundRegion((int)bgR1, (int)bgC1, (int)bgR2, (int)bgC2);
+                    UpdateBackgroundPosition();
+                }
+                break;
+            case "bghide":
+                HideBackground();
+                break;
+            case "bgopacity":
+                if (parts.Length >= 2 &&
+                    double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double bgOp))
+                {
+                    BgContainer.Opacity = Math.Clamp(bgOp, 0.0, 1.0);
+                }
+                break;
+
+            // --- Tile atlas system ---
+            case "tileset":
+                // tileset;filename;tileW;tileH
+                if (parts.Length >= 4 &&
+                    int.TryParse(parts[2], out int tileW) &&
+                    int.TryParse(parts[3], out int tileH))
+                {
+                    LoadTileset(parts[1], tileW, tileH);
+                }
+                break;
+            case "tilemap":
+                // tilemap;r1;c1;r2;c2
+                if (parts.Length >= 5 &&
+                    int.TryParse(parts[1], out int tmR1) &&
+                    int.TryParse(parts[2], out int tmC1) &&
+                    int.TryParse(parts[3], out int tmR2) &&
+                    int.TryParse(parts[4], out int tmC2))
+                {
+                    Terminal.SetTileRegion(tmR1, tmC1, tmR2, tmC2);
+                }
+                break;
+            case "tile":
+                // tile;screenRow;screenCol;spriteId
+                if (parts.Length >= 4 &&
+                    int.TryParse(parts[1], out int tRow) &&
+                    int.TryParse(parts[2], out int tCol) &&
+                    int.TryParse(parts[3], out int tId))
+                {
+                    Terminal.SetTile(tRow, tCol, tId);
+                }
+                break;
+            case "tiles":
+                // tiles;row;startCol;id1,id2,id3,...
+                if (parts.Length >= 4 &&
+                    int.TryParse(parts[1], out int tsRow) &&
+                    int.TryParse(parts[2], out int tsStartCol))
+                {
+                    var ids = parts[3].Split(',')
+                        .Select(s => int.TryParse(s.Trim(), out int v) ? v : -1)
+                        .ToArray();
+                    Terminal.SetTileRow(tsRow, tsStartCol, ids);
+                }
+                break;
+            case "tilefill":
+                // tilefill;r1;c1;r2;c2;spriteId
+                if (parts.Length >= 6 &&
+                    int.TryParse(parts[1], out int tfR1) &&
+                    int.TryParse(parts[2], out int tfC1) &&
+                    int.TryParse(parts[3], out int tfR2) &&
+                    int.TryParse(parts[4], out int tfC2) &&
+                    int.TryParse(parts[5], out int tfId))
+                {
+                    Terminal.FillTiles(tfR1, tfC1, tfR2, tfC2, tfId);
+                }
+                break;
+            case "tileopacity":
+                if (parts.Length >= 2 &&
+                    double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double tileOp))
+                {
+                    Terminal.SetTileOpacity(tileOp);
+                }
+                break;
+            case "tilemapclear":
+                Terminal.ClearTiles();
+                break;
+            case "tilescale":
+                if (parts.Length >= 2 && int.TryParse(parts[1], out int ts))
+                {
+                    Terminal.SetTileScale(ts);
+                }
+                break;
+            case "tilebegin":
+                Terminal.TileBeginBatch();
+                break;
+            case "tileend":
+                Terminal.TileEndBatch();
+                break;
+            case "tilerle":
+                // tilerle;row;startCol;id,count[,id,count,...]
+                if (parts.Length >= 4 &&
+                    int.TryParse(parts[1], out int rleRow) &&
+                    int.TryParse(parts[2], out int rleStartCol))
+                {
+                    var tokens = parts[3].Split(',')
+                        .Select(s => int.TryParse(s.Trim(), out int v) ? v : -1)
+                        .ToArray();
+                    if (tokens.Length >= 2 && tokens.Length % 2 == 0)
+                        Terminal.TileRle(rleRow, rleStartCol, tokens);
+                }
+                break;
+            case "tilescroll":
+                // tilescroll;dx;dy
+                if (parts.Length >= 3 &&
+                    int.TryParse(parts[1], out int scrollDx) &&
+                    int.TryParse(parts[2], out int scrollDy))
+                {
+                    Terminal.TileScroll(scrollDx, scrollDy);
+                }
+                break;
+            case "tilecopy":
+                // tilecopy;srcRow;srcCol;dstRow;dstCol;width;height
+                if (parts.Length >= 7 &&
+                    int.TryParse(parts[1], out int cpSrcRow) &&
+                    int.TryParse(parts[2], out int cpSrcCol) &&
+                    int.TryParse(parts[3], out int cpDstRow) &&
+                    int.TryParse(parts[4], out int cpDstCol) &&
+                    int.TryParse(parts[5], out int cpW) &&
+                    int.TryParse(parts[6], out int cpH))
+                {
+                    Terminal.TileCopy(cpSrcRow, cpSrcCol, cpDstRow, cpDstCol, cpW, cpH);
+                }
+                break;
+            case "tileswap":
+                // tileswap;id1;id2
+                if (parts.Length >= 3 &&
+                    int.TryParse(parts[1], out int swapId1) &&
+                    int.TryParse(parts[2], out int swapId2))
+                {
+                    Terminal.TileSwap(swapId1, swapId2);
+                }
+                break;
+            case "tilesetswap":
+                // tilesetswap;displayName;tileWidth;tileHeight — hot-swap atlas, keep grid
+                if (parts.Length >= 4 &&
+                    int.TryParse(parts[2], out int swTileW) &&
+                    int.TryParse(parts[3], out int swTileH))
+                {
+                    LoadTileset(parts[1], swTileW, swTileH);
+                }
+                break;
+
+            // --- TAP+ capability query (BBS → Client → BBS response) ---
+            case "tapquery":
+                SendTapReply();
+                break;
         }
     }
 
-    private async void ShowImage(string displayName)
+    private void SendTapReply()
     {
-        HideVideo();
+        var data = System.Text.Encoding.ASCII.GetBytes("\x1b]800;tapreply\x1b\\");
+        _viewModel.ConnectionManager.SendData(data);
+    }
+
+    // ================================================================
+    // Multi-Channel Image Overlays
+    // ================================================================
+
+    private async void ShowImage(string displayName, int channel)
+    {
+        if (channel == 0) HideVideo(); // Legacy behavior: imgshow on ch0 hides video
 
         var filePath = _viewModel.ResolveMediaFile(displayName);
 
         // Wait for download if not yet cached
+        if (filePath == null)
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                await Task.Delay(250);
+                filePath = _viewModel.ResolveMediaFile(displayName);
+                if (filePath != null) break;
+            }
+            if (filePath == null) return;
+        }
+
+        try
+        {
+            var ch = _imageChannels[channel];
+            var uri = new Uri(filePath);
+            bool isGif = Path.GetExtension(filePath).Equals(".gif", StringComparison.OrdinalIgnoreCase);
+
+            if (isGif)
+            {
+                var bitmapImg = new BitmapImage();
+                bitmapImg.BeginInit();
+                bitmapImg.CacheOption = BitmapCacheOption.OnLoad;
+                bitmapImg.UriSource = uri;
+                bitmapImg.EndInit();
+                ImageBehavior.SetAnimatedSource(ch.ImageControl, bitmapImg);
+            }
+            else
+            {
+                ImageBehavior.SetAnimatedSource(ch.ImageControl, null);
+                var bitmap = new BitmapImage();
+                bitmap.BeginInit();
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                bitmap.UriSource = uri;
+                bitmap.EndInit();
+                ch.ImageControl.Source = bitmap;
+            }
+
+            // Set default 80% centered position unless imgset/imgmove/imgresize already set it
+            if (!ch.PositionSet)
+            {
+                int cols = Terminal.Columns;
+                int rows = Terminal.Rows;
+                if (cols > 0 && rows > 0)
+                {
+                    ch.CellW = cols * 0.8;
+                    ch.CellH = rows * 0.8;
+                    ch.Col = (cols - ch.CellW) / 2.0 + 1;
+                    ch.Row = (rows - ch.CellH) / 2.0 + 1;
+                }
+            }
+            if (!_tapPlusHidden)
+                ch.Container.Visibility = Visibility.Visible;
+            ch.Active = true;
+            UpdateImagePosition(channel);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"TerminalView: Error loading image on channel {channel}: {ex.Message}");
+        }
+    }
+
+    private void HideImage(int channel)
+    {
+        var ch = _imageChannels[channel];
+        if (!ch.Active) return;
+        ch.Container.Visibility = Visibility.Collapsed;
+        ImageBehavior.SetAnimatedSource(ch.ImageControl, null);
+        ch.ImageControl.Source = null;
+        ch.Active = false;
+        ch.PositionSet = false;
+    }
+
+    private void UpdateImagePosition(int channel)
+    {
+        var ch = _imageChannels[channel];
+        if (!ch.Active) return;
+
+        var bbsRect = Terminal.GetBbsScreenRect();
+        int cols = Terminal.Columns;
+        int rows = Terminal.Rows;
+        if (cols <= 0 || rows <= 0) return;
+
+        double cellPixelW = bbsRect.Width / cols;
+        double cellPixelH = bbsRect.Height / rows;
+        var cellRect = TapCoordinateMapper.CellsToPixels(ch.Row, ch.Col, ch.CellW, ch.CellH, cellPixelW, cellPixelH);
+
+        // Compute aspect-ratio-preserved fit
+        double contentW = 0, contentH = 0;
+        if (ch.ImageControl.Source is BitmapSource bmp)
+        {
+            contentW = bmp.PixelWidth;
+            contentH = bmp.PixelHeight;
+        }
+
+        if (contentW > 0 && contentH > 0)
+        {
+            double scaleW = cellRect.Width / contentW;
+            double scaleH = cellRect.Height / contentH;
+            double scale = Math.Min(scaleW, scaleH);
+            double fitW = contentW * scale;
+            double fitH = contentH * scale;
+            double offsetX = (cellRect.Width - fitW) / 2.0;
+            double offsetY = (cellRect.Height - fitH) / 2.0;
+
+            ch.Container.Width = fitW;
+            ch.Container.Height = fitH;
+            ch.Container.Margin = new Thickness(
+                bbsRect.X + cellRect.Left + offsetX,
+                bbsRect.Y + cellRect.Top + offsetY,
+                0, 0);
+        }
+        else
+        {
+            ch.Container.Width = cellRect.Width;
+            ch.Container.Height = cellRect.Height;
+            ch.Container.Margin = new Thickness(bbsRect.X + cellRect.Left, bbsRect.Y + cellRect.Top, 0, 0);
+        }
+    }
+
+    // ================================================================
+    // TERMinator:Pic slots (Rainwire's pictures, native/pic_bridge.c)
+    // ================================================================
+
+    /// <summary>From the poll thread; handled on the UI thread in the order the board sent them.</summary>
+    private void OnPicCommand(string command) => Dispatcher.BeginInvoke(() => HandlePicCommand(command));
+
+    /// <summary>
+    /// "Show;id=n;rect=r1,c1,r2,c2;path=..." (the native side checked the name and found the file in the board's
+    /// cache), "Hide;id=n", or "HideAll" (also queued by a full screen clear, in stream order).
+    /// </summary>
+    private void HandlePicCommand(string command)
+    {
+        if (command == "HideAll")
+        {
+            HideAllPics();
+            return;
+        }
+        if (command.StartsWith("Hide;id=", StringComparison.Ordinal))
+        {
+            if (int.TryParse(command.AsSpan(8), out int hideId) && hideId >= 0 && hideId < MaxPicSlots)
+                HidePic(hideId);
+            return;
+        }
+        if (!command.StartsWith("Show;", StringComparison.Ordinal))
+            return;
+        // Queued just before the call ended: the disconnect has cleared the slots already
+        if (_viewModel.ConnectionManager.State == ConnectionState.Disconnected)
+            return;
+
+        // path= is last and runs to the end (a folder name may hold ';')
+        int pathAt = command.IndexOf(";path=", StringComparison.Ordinal);
+        if (pathAt < 0) return;
+        string path = command[(pathAt + 6)..];
+        int id = -1;
+        int[]? rect = null;
+        foreach (var part in command[5..pathAt].Split(';'))
+        {
+            if (part.StartsWith("id=", StringComparison.Ordinal) && int.TryParse(part.AsSpan(3), out int n))
+                id = n;
+            else if (part.StartsWith("rect=", StringComparison.Ordinal))
+            {
+                var nums = part[5..].Split(',');
+                if (nums.Length == 4 && nums.All(x => int.TryParse(x, out _)))
+                    rect = nums.Select(int.Parse).ToArray();
+            }
+        }
+        if (id < 0 || id >= MaxPicSlots || rect == null || path.Length == 0)
+            return;
+        ShowPic(id, path, rect[0], rect[1], rect[2], rect[3]);
+    }
+
+    private void ShowPic(int id, string path, int row1, int col1, int row2, int col2)
+    {
+        var slot = _picSlots[id];
+        try
+        {
+            string full = Path.GetFullPath(path);
+            if (!File.Exists(full)) return;
+
+            // OnLoad reads the whole file now, so the cache file isn't held open (the board may store it again)
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.UriSource = new Uri(full);
+            bitmap.EndInit();
+
+            // A Show on a busy slot replaces it
+            ImageBehavior.SetAnimatedSource(slot.ImageControl, null);
+            slot.ImageControl.Source = null;
+            if (Path.GetExtension(full).Equals(".gif", StringComparison.OrdinalIgnoreCase))
+            {
+                // An animated GIF loops forever whatever its own loop count says; one frame just shows still
+                ImageBehavior.SetRepeatBehavior(slot.ImageControl, System.Windows.Media.Animation.RepeatBehavior.Forever);
+                ImageBehavior.SetAnimatedSource(slot.ImageControl, bitmap);
+            }
+            else
+            {
+                slot.ImageControl.Source = bitmap;
+            }
+
+            slot.PixelW = bitmap.PixelWidth;
+            slot.PixelH = bitmap.PixelHeight;
+            slot.Row1 = row1;
+            slot.Col1 = col1;
+            slot.Row2 = row2;
+            slot.Col2 = col2;
+            slot.Active = true;
+            slot.Container.Visibility = _scrollbackOverlayHidden ? Visibility.Collapsed : Visibility.Visible;
+            UpdatePicPosition(id);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"TerminalView: Pic slot {id} couldn't load {path}: {ex.Message}");
+            HidePic(id);
+        }
+    }
+
+    private void HidePic(int id)
+    {
+        var slot = _picSlots[id];
+        if (!slot.Active) return;
+        slot.Container.Visibility = Visibility.Collapsed;
+        ImageBehavior.SetAnimatedSource(slot.ImageControl, null);
+        slot.ImageControl.Source = null;
+        slot.Active = false;
+    }
+
+    /// <summary>Hides every Pic slot: HideAll, a full screen clear, and disconnect.</summary>
+    public void HideAllPics()
+    {
+        for (int i = 0; i < MaxPicSlots; i++) HidePic(i);
+    }
+
+    private void RepositionPics()
+    {
+        for (int i = 0; i < MaxPicSlots; i++)
+            UpdatePicPosition(i);
+    }
+
+    /// <summary>Fits the picture inside its cell rect keeping its aspect, centred (as TAP+'s UpdateImagePosition).</summary>
+    private void UpdatePicPosition(int id)
+    {
+        var slot = _picSlots[id];
+        if (!slot.Active) return;
+
+        var bbsRect = Terminal.GetBbsScreenRect();
+        int cols = Terminal.Columns;
+        int rows = Terminal.Rows;
+        if (cols <= 0 || rows <= 0) return;
+
+        double cellPixelW = bbsRect.Width / cols;
+        double cellPixelH = bbsRect.Height / rows;
+        var cellRect = TapCoordinateMapper.CellsToPixels(slot.Row1, slot.Col1, slot.Col2 - slot.Col1 + 1,
+            slot.Row2 - slot.Row1 + 1, cellPixelW, cellPixelH);
+
+        double fitW = cellRect.Width, fitH = cellRect.Height;
+        if (slot.PixelW > 0 && slot.PixelH > 0)
+        {
+            // Fit as if cells were 8x16 (how the board draws the still under it), then stretch with the
+            // screen: on cells taller than 1:2 an aspect fit sat lower and left the art's edge rows showing.
+            double picW = slot.PixelW * cellPixelW / 8.0, picH = slot.PixelH * cellPixelH / 16.0;
+            double scale = Math.Min(cellRect.Width / picW, cellRect.Height / picH);
+            fitW = picW * scale;
+            fitH = picH * scale;
+        }
+        slot.Container.Width = fitW;
+        slot.Container.Height = fitH;
+        slot.Container.Margin = new Thickness(
+            bbsRect.X + cellRect.Left + (cellRect.Width - fitW) / 2.0,
+            bbsRect.Y + cellRect.Top + (cellRect.Height - fitH) / 2.0,
+            0, 0);
+    }
+
+    // ================================================================
+    // Background Image Underlay (supports animated GIF)
+    // ================================================================
+
+    private async void ShowBackground(string displayName)
+    {
+        var filePath = _viewModel.ResolveMediaFile(displayName);
+
         if (filePath == null)
         {
             for (int i = 0; i < 40; i++)
@@ -513,52 +1447,98 @@ public partial class TerminalView : UserControl
                 bitmapImg.CacheOption = BitmapCacheOption.OnLoad;
                 bitmapImg.UriSource = uri;
                 bitmapImg.EndInit();
-                ImageBehavior.SetAnimatedSource(ImageOverlay, bitmapImg);
+                ImageBehavior.SetAnimatedSource(BgOverlay, bitmapImg);
             }
             else
             {
-                ImageBehavior.SetAnimatedSource(ImageOverlay, null);
+                ImageBehavior.SetAnimatedSource(BgOverlay, null);
                 var bitmap = new BitmapImage();
                 bitmap.BeginInit();
                 bitmap.CacheOption = BitmapCacheOption.OnLoad;
                 bitmap.UriSource = uri;
                 bitmap.EndInit();
-                ImageOverlay.Source = bitmap;
+                BgOverlay.Source = bitmap;
             }
 
-            // Set default 80% centered position unless imgset/imgmove/imgresize already set it
-            if (!_imagePositionSet)
-            {
-                int cols = Terminal.Columns;
-                int rows = Terminal.Rows;
-                if (cols > 0 && rows > 0)
-                {
-                    _imageCellW = cols * 0.8;
-                    _imageCellH = rows * 0.8;
-                    _imageCol = (cols - _imageCellW) / 2.0 + 1;
-                    _imageRow = (rows - _imageCellH) / 2.0 + 1;
-                }
-            }
+            _bgActive = true;
+            Terminal.SetBackgroundActive(true);
             if (!_tapPlusHidden)
-                ImageContainer.Visibility = Visibility.Visible;
-            _imageActive = true;
-            UpdateImagePosition();
+                BgContainer.Visibility = Visibility.Visible;
+            UpdateBackgroundPosition();
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"TerminalView: Error loading image: {ex.Message}");
+            Debug.WriteLine($"TerminalView: Error loading background: {ex.Message}");
         }
     }
 
-    private void HideImage()
+    private void HideBackground()
     {
-        if (!_imageActive) return;
-        ImageContainer.Visibility = Visibility.Collapsed;
-        ImageBehavior.SetAnimatedSource(ImageOverlay, null);
-        ImageOverlay.Source = null;
-        _imageActive = false;
-        _imagePositionSet = false;
+        if (!_bgActive) return;
+        BgContainer.Visibility = Visibility.Collapsed;
+        ImageBehavior.SetAnimatedSource(BgOverlay, null);
+        BgOverlay.Source = null;
+        BgContainer.Opacity = 1.0;
+        _bgActive = false;
+        Terminal.SetBackgroundActive(false);
     }
+
+    private void UpdateBackgroundPosition()
+    {
+        if (!_bgActive) return;
+
+        var bbsRect = Terminal.GetBbsScreenRect();
+        int cols = Terminal.Columns;
+        int rows = Terminal.Rows;
+        if (cols <= 0 || rows <= 0) return;
+
+        double cellPixelW = bbsRect.Width / cols;
+        double cellPixelH = bbsRect.Height / rows;
+        var rect = TapCoordinateMapper.CellsToPixels(_bgRow, _bgCol, _bgCellW, _bgCellH, cellPixelW, cellPixelH);
+
+        BgContainer.Width = rect.Width;
+        BgContainer.Height = rect.Height;
+        BgContainer.Margin = new Thickness(bbsRect.X + rect.Left, bbsRect.Y + rect.Top, 0, 0);
+    }
+
+    // ================================================================
+    // Tile Atlas System
+    // ================================================================
+
+    private async void LoadTileset(string displayName, int tileW, int tileH)
+    {
+        var filePath = _viewModel.ResolveMediaFile(displayName);
+
+        if (filePath == null)
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                await Task.Delay(250);
+                filePath = _viewModel.ResolveMediaFile(displayName);
+                if (filePath != null) break;
+            }
+            if (filePath == null) return;
+        }
+
+        try
+        {
+            var bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.UriSource = new Uri(filePath);
+            bitmap.EndInit();
+            bitmap.Freeze();
+            Terminal.SetTileAtlas(bitmap, tileW, tileH);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"TerminalView: Error loading tileset: {ex.Message}");
+        }
+    }
+
+    // ================================================================
+    // Logo Overlay (unchanged)
+    // ================================================================
 
     private async void ShowLogo(string displayName)
     {
@@ -637,52 +1617,9 @@ public partial class TerminalView : UserControl
         LogoContainer.Margin = new Thickness(bbsRect.X + rect.Left, bbsRect.Y + rect.Top, 0, 0);
     }
 
-    private void UpdateImagePosition()
-    {
-        if (!_imageActive) return;
-
-        var bbsRect = Terminal.GetBbsScreenRect();
-        int cols = Terminal.Columns;
-        int rows = Terminal.Rows;
-        if (cols <= 0 || rows <= 0) return;
-
-        double cellPixelW = bbsRect.Width / cols;
-        double cellPixelH = bbsRect.Height / rows;
-        var cellRect = TapCoordinateMapper.CellsToPixels(_imageRow, _imageCol, _imageCellW, _imageCellH, cellPixelW, cellPixelH);
-
-        // Compute aspect-ratio-preserved fit so the container matches the
-        // actual rendered image dimensions (no pillarboxing/letterboxing gaps).
-        double contentW = 0, contentH = 0;
-        if (ImageOverlay.Source is System.Windows.Media.Imaging.BitmapSource bmp)
-        {
-            contentW = bmp.PixelWidth;
-            contentH = bmp.PixelHeight;
-        }
-
-        if (contentW > 0 && contentH > 0)
-        {
-            double scaleW = cellRect.Width / contentW;
-            double scaleH = cellRect.Height / contentH;
-            double scale = Math.Min(scaleW, scaleH);
-            double fitW = contentW * scale;
-            double fitH = contentH * scale;
-            double offsetX = (cellRect.Width - fitW) / 2.0;
-            double offsetY = (cellRect.Height - fitH) / 2.0;
-
-            ImageContainer.Width = fitW;
-            ImageContainer.Height = fitH;
-            ImageContainer.Margin = new Thickness(
-                bbsRect.X + cellRect.Left + offsetX,
-                bbsRect.Y + cellRect.Top + offsetY,
-                0, 0);
-        }
-        else
-        {
-            ImageContainer.Width = cellRect.Width;
-            ImageContainer.Height = cellRect.Height;
-            ImageContainer.Margin = new Thickness(bbsRect.X + cellRect.Left, bbsRect.Y + cellRect.Top, 0, 0);
-        }
-    }
+    // ================================================================
+    // Video Overlay
+    // ================================================================
 
     private async void TryPlayVideo(string displayName)
     {
@@ -702,7 +1639,7 @@ public partial class TerminalView : UserControl
         var ext = Path.GetExtension(filePath).ToLowerInvariant();
         if (ext is not ".mp4" and not ".m4v" and not ".webm") return;
 
-        HideImage();
+        HideImage(0);
         HideVideo();
 
         try
@@ -759,6 +1696,37 @@ public partial class TerminalView : UserControl
         _videoActive = false;
     }
 
+    private void UpdateVideoPosition()
+    {
+        if (!_videoActive) return;
+
+        var bbsRect = Terminal.GetBbsScreenRect();
+        int cols = Terminal.Columns;
+        int rows = Terminal.Rows;
+        if (cols <= 0 || rows <= 0) return;
+
+        double cellPixelW = bbsRect.Width / cols;
+        double cellPixelH = bbsRect.Height / rows;
+        var cellRect = TapCoordinateMapper.CellsToPixels(_videoRow, _videoCol, _videoCellW, _videoCellH, cellPixelW, cellPixelH);
+
+        VideoContainer.Width = cellRect.Width;
+        VideoContainer.Height = cellRect.Height;
+        VideoContainer.Margin = new Thickness(bbsRect.X + cellRect.Left, bbsRect.Y + cellRect.Top, 0, 0);
+
+        // Force VLC to stretch video to fill container (no black bars)
+        if (_mediaPlayer != null)
+        {
+            int w = (int)cellRect.Width;
+            int h = (int)cellRect.Height;
+            if (w > 0 && h > 0)
+                _mediaPlayer.AspectRatio = $"{w}:{h}";
+        }
+    }
+
+    // ================================================================
+    // Visualizer
+    // ================================================================
+
     private void ShowVisualizer(double row, double col, double width, double height, string style)
     {
         _vizRow = row;
@@ -788,40 +1756,35 @@ public partial class TerminalView : UserControl
         Visualizer.Hide();
     }
 
+    // ================================================================
+    // Overlay Repositioning
+    // ================================================================
+
     private void RepositionOverlays()
     {
-        UpdateImagePosition();
+        UpdateBackgroundPosition();
+        for (int i = 0; i < MaxImageChannels; i++)
+            UpdateImagePosition(i);
+        RepositionPics();
         UpdateLogoPosition();
         UpdateVideoPosition();
         if (_vizActive)
             ShowVisualizer(_vizRow, _vizCol, _vizCellW, _vizCellH, _vizStyle);
     }
 
-    private void UpdateVideoPosition()
+    /// <summary>
+    /// Stops ALL TAP+ subsystems: images, video, visualizer, audio, tiles, background, logo.
+    /// Called by the "stopall" TAP+ command and on disconnect.
+    /// </summary>
+    public void StopAllTapPlus()
     {
-        if (!_videoActive) return;
-
-        var bbsRect = Terminal.GetBbsScreenRect();
-        int cols = Terminal.Columns;
-        int rows = Terminal.Rows;
-        if (cols <= 0 || rows <= 0) return;
-
-        double cellPixelW = bbsRect.Width / cols;
-        double cellPixelH = bbsRect.Height / rows;
-        var cellRect = TapCoordinateMapper.CellsToPixels(_videoRow, _videoCol, _videoCellW, _videoCellH, cellPixelW, cellPixelH);
-
-        VideoContainer.Width = cellRect.Width;
-        VideoContainer.Height = cellRect.Height;
-        VideoContainer.Margin = new Thickness(bbsRect.X + cellRect.Left, bbsRect.Y + cellRect.Top, 0, 0);
-
-        // Force VLC to stretch video to fill container (no black bars)
-        if (_mediaPlayer != null)
-        {
-            int w = (int)cellRect.Width;
-            int h = (int)cellRect.Height;
-            if (w > 0 && h > 0)
-                _mediaPlayer.AspectRatio = $"{w}:{h}";
-        }
+        for (int i = 0; i < MaxImageChannels; i++) HideImage(i);
+        HideVideo();
+        HideVisualizer();
+        HideBackground();
+        HideLogo();
+        Terminal.ClearTiles();
+        _viewModel.StopAllAudio();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -832,10 +1795,14 @@ public partial class TerminalView : UserControl
         _viewModel.ScreenUpdatedEvent -= OnScreenUpdated;
         _viewModel.ConnectionManager.FontChanged -= OnFontChanged;
         _viewModel.TapPlusCommandReceived -= OnTapPlusCommand;
-        HideImage();
+        _viewModel.ConnectionManager.PicCommandReceived -= OnPicCommand;
+        HideAllPics();
+        HideBackground();
+        for (int i = 0; i < MaxImageChannels; i++) HideImage(i);
         HideLogo();
         HideVideo();
         HideVisualizer();
+        Terminal.ClearTiles();
         // Dispose LibVLC resources
         _mediaPlayer?.Dispose();
         _mediaPlayer = null;

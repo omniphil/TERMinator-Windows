@@ -17,6 +17,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <mmsystem.h>   /* timeBeginPeriod for syncterm_wait_for_data */
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -33,9 +34,23 @@
 #include "ciolib.h"
 #include "genwrap.h"
 #include "sockwrap.h"
+#include "apc_bridge.h"
+#include "evdev_codes.h"
+#include "rlogin.h"       /* rlogin_sock: the telnet/raw TCP socket, for TCP_NODELAY */
+#include "trace_bridge.h"  /* TRACE: TERMinator Render And Compute Engine escapes */
+#include "mouse_bridge.h"  /* xterm mouse reports (CSI ? 1000 h and friends), as SyncTERM sends them */
 
 #ifndef WITHOUT_CRYPTLIB
 #include "ssh.h"
+#ifdef WITH_WEBSOCKET
+#include "conn_websocket.h"
+
+/* Route WebSocket diagnostics into the SSH debug log window */
+extern void ssh_debug_log(const char *fmt, ...);
+static void websocket_bridge_log(const char *msg) {
+    ssh_debug_log("[ws] %s\n", msg);
+}
+#endif
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -60,6 +75,7 @@
 /* ------------------------------------------------------------------ */
 static char g_tap_logpath[512] = {0};
 static void tap_debug_log(const char *fmt, ...);
+static int tap_debug_enabled(void);
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                           */
@@ -81,6 +97,14 @@ static int g_connected = 0;
 static int g_initialized = 0;
 static CRITICAL_SECTION g_lock;
 
+/*
+ * Screen copies waiting for g_lock. The poll thread takes g_lock for every 4 KB it parses and gives it back for only
+ * a moment between reads, and a critical section isn't fair: under a steady stream (a door sending full-screen colour
+ * frames) the UI thread's screen copy could wait through most of a batch, so frames were parsed and answered for but
+ * few were drawn. process_data steps aside while one is waiting.
+ */
+static volatile LONG g_snapshot_waiting = 0;
+
 /* Terminal dimensions */
 int g_term_width = 80;
 int g_term_height = 24;
@@ -90,16 +114,19 @@ int g_current_font_id = 0;
 
 /* Connection settings (set before connect, applied during connect) */
 static int g_hide_status_line = 1;  /* Default to hiding status line */
+static int g_ssh_blank_login = 0;   /* SSH with no credentials: the board logs the caller in (ssh.c ssh_blank_login) */
 static int g_screen_mode = SCREEN_MODE_80X25;  /* Default screen mode */
+static int g_emulation = CTERM_EMULATION_ANSI_BBS;  /* cterm emulation, derived from screen mode */
 static char g_font_name[256] = "Codepage 437 English";  /* Default font */
 
-/* Connection config */
-static struct bbslist g_bbs_config;
+/* Connection config (not static — wpf_stubs.c reads credentials for uifcinput) */
+struct bbslist g_bbs_config;
 
 /* ZMODEM auto-detection */
 static volatile int g_zmodem_detected = 0;      /* Download init (ZRQINIT) detected */
 static volatile int g_zmodem_upload_ready = 0;   /* Upload init (ZRINIT) detected */
 static unsigned char g_zmodem_buffer[4096];
+static LONG g_timer_raised = 0;   /* 1 ms timer resolution held by syncterm_wait_for_data */
 static int g_zmodem_buffer_len = 0;
 static CRITICAL_SECTION g_zmodem_lock;
 
@@ -125,12 +152,30 @@ static _Atomic uint64_t g_bytes_sent = 0;
 static _Atomic uint64_t g_bytes_received = 0;
 static _Atomic int64_t g_connect_time_ms = 0;  /* Timestamp when connected */
 
+/* Modem speed emulation, in bps (0 = full speed). The user's setting wins; without one, a board can set its own
+   speed with CSI Ps1 ; Ps2 * r. Incoming data is metered with a token bucket in syncterm_process_data. */
+static _Atomic int g_emulated_bps = 0;
+static _Atomic int g_host_bps = 0;
+static double g_bps_credit = 0;    /* characters the emulated line may still deliver; guarded by g_lock */
+static int64_t g_bps_last_ms = 0;  /* when the credit was last topped up; guarded by g_lock */
+
+/* Look-ahead for terminal queries in data still queued behind the speed meter (see find_pending_query_end) */
+static unsigned char g_query_peek[32768];              /* guarded by g_lock */
+static size_t g_query_scan_waiting = (size_t)-1;       /* queue length at the last scan that found nothing */
+
 /* Session logging */
 #define LOG_BUFFER_SIZE (64 * 1024)  /* 64KB circular buffer for logging */
 static unsigned char g_log_buffer[LOG_BUFFER_SIZE];
 static volatile int g_log_buffer_len = 0;
 static volatile int g_logging_enabled = 0;
 static CRITICAL_SECTION g_log_lock;
+
+/* Physical key reports (CSI = 1 h), ported from upstream SyncTERM (section above syncterm_send_key) */
+#define PK_MAX_EVDEV 1024
+static CRITICAL_SECTION g_pk_lock;
+static volatile LONG g_key_modes = 0;              /* bit 0: CSI = 1 h, bit 1: CSI = 2 h; mirrored after cterm_write */
+static uint8_t g_pk_reported[PK_MAX_EVDEV / 8];    /* keys whose press the board was sent; guarded by g_pk_lock */
+static void keyev_reset(void);
 
 /* Track whether critical sections have been initialized */
 static int g_locks_initialized = 0;
@@ -232,6 +277,7 @@ static void syncterm_bridge_init_locks(void) {
         InitializeCriticalSection(&g_zmodem_lock);
         InitializeCriticalSection(&g_audio_lock);
         InitializeCriticalSection(&g_log_lock);
+        InitializeCriticalSection(&g_pk_lock);
         g_locks_initialized = 1;
     }
 }
@@ -314,7 +360,7 @@ SYNCTERM_API int syncterm_init(void) {
     /* Initialize terminal emulator */
     g_cterm = cterm_init(g_term_height, g_term_width, 1, 1,
                          g_scrollback_lines, scrollback_cols,
-                         g_scrollback, CTERM_EMULATION_ANSI_BBS);
+                         g_scrollback, g_emulation);
     if (!g_cterm) {
         LOGE("Failed to initialize cterm");
         free(g_scrollback);
@@ -364,6 +410,32 @@ SYNCTERM_API void syncterm_destroy(void) {
     g_current_font_id = 0;
     strcpy(g_font_name, "Codepage 437 English");
 
+    /* Reset connection stats and detection flags */
+    atomic_store(&g_bytes_sent, 0);
+    atomic_store(&g_bytes_received, 0);
+    atomic_store(&g_connect_time_ms, 0);
+    g_bell_detected = 0;
+    g_zmodem_detected = 0;
+    g_zmodem_upload_ready = 0;
+    g_zmodem_buffer_len = 0;
+
+    /* Reset audio command queue */
+    EnterCriticalSection(&g_audio_lock);
+    g_audio_queue_head = 0;
+    g_audio_queue_tail = 0;
+    g_audio_queue_count = 0;
+    LeaveCriticalSection(&g_audio_lock);
+
+    /* Reset log buffer */
+    EnterCriticalSection(&g_log_lock);
+    g_log_buffer_len = 0;
+    g_logging_enabled = 0;
+    LeaveCriticalSection(&g_log_lock);
+
+    /* Reset terminal dimensions to defaults */
+    g_term_width = 80;
+    g_term_height = 24;
+
     g_initialized = 0;
 
     LeaveCriticalSection(&g_lock);
@@ -379,7 +451,8 @@ SYNCTERM_API void syncterm_destroy(void) {
 /* ------------------------------------------------------------------ */
 
 /* Connect to a server (Telnet or SSH) */
-/* protocol: CONN_TYPE_TELNET (3) or CONN_TYPE_SSH (5) */
+/* protocol: CONN_TYPE_TELNET (3), CONN_TYPE_RAW (4), CONN_TYPE_SSH (5),
+   CONN_TYPE_TELNETS (12), CONN_TYPE_WEBSOCKET (14), CONN_TYPE_WEBSOCKETS (15) */
 SYNCTERM_API int syncterm_connect(const char *host, int port, int protocol,
                                   const char *username, const char *password) {
     LOGI("syncterm_connect called (protocol=%d)", protocol);
@@ -436,6 +509,12 @@ SYNCTERM_API int syncterm_connect(const char *host, int port, int protocol,
             g_bbs_config.password[sizeof(g_bbs_config.password) - 1] = '\0';
             LOGI("SSH password set (length=%zu)", strlen(password));
         }
+
+        /* Blank login: no prompts; ssh.c logs in as "bbs" with a password Rainwire ignores */
+        ssh_blank_login = g_ssh_blank_login;
+        ssh_offer_key = 0;  /* never the client key: the entry's own account logs in (ssh.c ssh_offer_key) */
+        if (ssh_blank_login)
+            LOGI("SSH blank login");
 #else
         LOGE("SSH requested but cryptlib not available - falling back to Telnet");
         g_bbs_config.type = CONN_TYPE_TELNET;
@@ -448,6 +527,30 @@ SYNCTERM_API int syncterm_connect(const char *host, int port, int protocol,
         LOGI("TelnetS connection requested");
 #else
         LOGE("TelnetS requested but cryptlib not available - falling back to Telnet");
+        g_bbs_config.type = CONN_TYPE_TELNET;
+        g_bbs_config.conn_type = CONN_TYPE_TELNET;
+#endif
+    } else if (protocol == CONN_TYPE_RAW) {
+        /* Raw: a plain 8-bit socket, NO telnet negotiation and no IAC handling.
+         *
+         * Not every board on port 23 actually speaks telnet. Against one that does not,
+         * our telnet layer eats any 0xFF in the stream as an IAC command. ZMODEM shrugs
+         * that off because it escapes IAC itself before the bytes reach the wire, but
+         * X/YMODEM blocks ARE raw file bytes, so a download CRCs, retries and dies while
+         * ZMODEM on the same board is perfectly happy. This is the escape hatch for that,
+         * and it is why IcyTerm exposes a connection-type picker too. */
+        g_bbs_config.type = CONN_TYPE_RAW;
+        g_bbs_config.conn_type = CONN_TYPE_RAW;
+        LOGI("Raw (no telnet negotiation) connection requested");
+    } else if (protocol == CONN_TYPE_WEBSOCKET || protocol == CONN_TYPE_WEBSOCKETS) {
+        /* WebSocket / Secure WebSocket (RFC 6455 carrying a telnet stream) */
+#ifdef WITH_WEBSOCKET
+        g_bbs_config.type = protocol;
+        g_bbs_config.conn_type = protocol;
+        websocket_log_cb = websocket_bridge_log;
+        LOGI("%s connection requested", protocol == CONN_TYPE_WEBSOCKETS ? "Secure WebSocket" : "WebSocket");
+#else
+        LOGE("WebSocket requested but not built in - falling back to Telnet");
         g_bbs_config.type = CONN_TYPE_TELNET;
         g_bbs_config.conn_type = CONN_TYPE_TELNET;
 #endif
@@ -483,11 +586,36 @@ SYNCTERM_API int syncterm_connect(const char *host, int port, int protocol,
 
     LOGI("Connecting to %s:%d (type=%d)", host, port, g_bbs_config.conn_type);
 
+    /* Clear SSH debug log and reset retry counter for new connection */
+    extern void ssh_debug_log(const char *fmt, ...);
+    extern void ssh_debug_clear_log(void);
+    extern void ssh_debug_reset_retry_count(void);
+    ssh_debug_clear_log();
+    ssh_debug_reset_retry_count();
+    ssh_debug_log("=== SSH Connection Attempt ===\n");
+    ssh_debug_log("Host: %s  Port: %d  Protocol: %d (%s)\n",
+                  host, port, g_bbs_config.conn_type,
+                  g_bbs_config.conn_type == CONN_TYPE_SSH ? "SSH" :
+                  g_bbs_config.conn_type == CONN_TYPE_TELNETS ? "TelnetS" :
+                  g_bbs_config.conn_type == CONN_TYPE_WEBSOCKET ? "WebSocket" :
+                  g_bbs_config.conn_type == CONN_TYPE_WEBSOCKETS ? "Secure WebSocket" :
+                  g_bbs_config.conn_type == CONN_TYPE_RAW ? "Raw" : "Telnet");
+    ssh_debug_log("Username: '%s'  Password: %s  Screen: %dx%d\n",
+                  g_bbs_config.user,
+                  g_bbs_config.password[0] ? "(set)" : "(empty)",
+                  g_term_width, g_term_height);
+
+    /* Release g_lock before the blocking conn_connect() call so that
+       syncterm_disconnect() can run from another thread to cancel it. */
+    LeaveCriticalSection(&g_lock);
+
     /* Attempt connection */
     /* NOTE: conn_connect() returns conn_api.terminate which is: */
     /*   - true (non-zero) on FAILURE (connection was terminated) */
     /*   - false (0) on SUCCESS (connection is active) */
     bool terminated = conn_connect(&g_bbs_config);
+
+    EnterCriticalSection(&g_lock);
 
     if (!terminated) {
         g_connected = 1;
@@ -495,28 +623,88 @@ SYNCTERM_API int syncterm_connect(const char *host, int port, int protocol,
         g_bytes_sent = 0;
         g_bytes_received = 0;
         g_connect_time_ms = get_current_time_ms();
+        g_host_bps = 0;
+        g_bps_credit = 0;
+        g_bps_last_ms = 0;
+        g_query_scan_waiting = (size_t)-1;
+
+        /* Plain telnet/raw sockets come out of conn_socket_connect() with Nagle on, so the OS holds back each small
+         * write until the previous one is ACKed: key reports and the cursor-position replies SyncDOOM paces its frames
+         * on. SSH, TelnetS and WebSocket already turn it off. Windows-only, so it lives here and not in shared conn.c. */
+        if (g_bbs_config.conn_type == CONN_TYPE_TELNET || g_bbs_config.conn_type == CONN_TYPE_RAW) {
+            int on = 1;
+            if (setsockopt(rlogin_sock, IPPROTO_TCP, TCP_NODELAY, (char *)&on, sizeof(on)) != 0)
+                LOGW("setsockopt(TCP_NODELAY) failed: %d", WSAGetLastError());
+        }
+
         LOGI("Connected successfully");
+        ssh_debug_log("\n=== Connection SUCCEEDED ===\n");
     } else {
         LOGE("Connection failed (terminated=%d)", terminated);
+        ssh_debug_log("\n=== Connection FAILED ===\n");
     }
 
     LeaveCriticalSection(&g_lock);
     return !terminated ? 1 : 0;
 }
 
-/* Disconnect from server */
+/* Disconnect from server — also signals conn_socket_connect() to abort */
 SYNCTERM_API void syncterm_disconnect(void) {
     LOGI("syncterm_disconnect called");
+
+    /* Signal the connection polling loop to abort.
+       conn_api is defined in conn.c — its terminate field is atomic_bool. */
+    extern struct conn_api conn_api;
+    conn_api.terminate = true;
 
     EnterCriticalSection(&g_lock);
 
     if (g_connected) {
         conn_close();
         g_connected = 0;
+        wpf_apc_session_reset();
+        trace_session_reset();
+        keyev_reset();
+        mouse_bridge_reset();
         LOGI("Disconnected");
     }
 
     LeaveCriticalSection(&g_lock);
+
+    if (InterlockedExchange(&g_timer_raised, 0))
+        timeEndPeriod(1);
+}
+
+/* Blocks up to timeout_ms until received data is waiting and returns as soon as it is, so the poll loop
+ * answers a door that paces frames on our cursor-position replies (SyncDoom) the moment the frame lands
+ * instead of after a fixed sleep (Task.Delay(16) is ~31 ms at the default timer resolution). Checks every
+ * 1 ms under g_lock: conn_close() tears conn_inbuf down under the same lock, so a disconnect can't free it
+ * mid-wait. The 1 ms timer resolution is held while connected and released in syncterm_disconnect.
+ * Returns the bytes waiting, or 0 on timeout or when not connected. */
+SYNCTERM_API int syncterm_wait_for_data(int timeout_ms) {
+    DWORD start = timeGetTime();
+    DWORD span = timeout_ms > 0 ? (DWORD)timeout_ms : 0;
+
+    for (;;) {
+        size_t waiting = 0;
+        int connected;
+
+        EnterCriticalSection(&g_lock);
+        connected = g_connected;
+        if (connected)
+            waiting = conn_data_waiting();
+        LeaveCriticalSection(&g_lock);
+
+        if (!connected)
+            return 0;
+        if (waiting > 0)
+            return waiting > INT_MAX ? INT_MAX : (int)waiting;
+        if (InterlockedCompareExchange(&g_timer_raised, 1, 0) == 0)
+            timeBeginPeriod(1);
+        if (timeGetTime() - start >= span)
+            return 0;
+        Sleep(1);
+    }
 }
 
 /* Check if connected */
@@ -557,6 +745,212 @@ SYNCTERM_API int syncterm_send_data(const uint8_t *data, int len) {
     return sent;
 }
 
+/* ------------------------------------------------------------------ */
+/* Physical key reports (CSI = 1 h / CSI = 2 h)                        */
+/* ------------------------------------------------------------------ */
+/* Ported from upstream SyncTERM (sbbs ee025717 "Add physical key event reporting": cterm.c cterm_pk_*,
+ * win32cio.c win32_evdev_key, key.c).  A door sends CSI = 1 h to get CSI = Pk K on every physical key press and
+ * CSI = Pk k on every release (Pk = Linux evdev code), and CSI = 2 h to stop the normal typed bytes.  Doors
+ * built on termgfx (SyncDoom, SyncDuke, ...) turn it on when our CSI < c reply lists capability 8, which cterm
+ * adds once key_event_mode_change is set.  Without it they only see key presses and fake a hold with an
+ * auto-release timer, which is what made movement stutter and multi-key input (run + strafe + fire) unreliable.
+ *
+ * cterm keeps the mode flags; g_key_modes mirrors them after every cterm_write so the UI thread can read them
+ * without g_lock (held for the whole of a large frame).  The WPF side (TerminalCanvas) feeds raw
+ * WM_KEYDOWN/WM_KEYUP scancodes to syncterm_key_event_win32 and drops its own typed bytes while bit 1 is set. */
+
+static void keyev_clear_reported(void) {
+    if (!g_locks_initialized)
+        return;
+    EnterCriticalSection(&g_pk_lock);
+    memset(g_pk_reported, 0, sizeof(g_pk_reported));
+    LeaveCriticalSection(&g_pk_lock);
+}
+
+/* CSI = 1 h / l, called from inside cterm_write.  Either way the remembered key state starts clean: upstream clears
+ * it on disable, and the settle window in termgfx expects no stale presses on enable. */
+static void keyev_mode_change(int enable, void *cbdata) {
+    (void)enable;
+    (void)cbdata;
+    keyev_clear_reported();
+}
+
+static void keyev_attach(struct cterminal *cterm) {
+    if (cterm && cterm->key_event_mode_change != keyev_mode_change) {
+        cterm->key_event_mode_change = keyev_mode_change;
+        cterm->key_event_mode_change_cbdata = NULL;
+    }
+}
+
+static void keyev_sync_modes(struct cterminal *cterm) {
+    LONG modes = 0;
+    if (cterm) {
+        if (cterm->pk_mode)
+            modes |= 1;
+        if (cterm->suppress_translated_keys)
+            modes |= 2;
+    }
+    InterlockedExchange(&g_key_modes, modes);
+}
+
+static void keyev_reset(void) {
+    InterlockedExchange(&g_key_modes, 0);
+    keyev_clear_reported();
+}
+
+static uint16_t win32_evdev_from_set1_scancode(WORD scan, BOOL enhanced) {
+    scan &= 0xff;
+    if (scan == 0)
+        return 0;
+
+    if (enhanced) {
+        switch (scan) {
+            case 0x1c: return EVDEV_KEY_KPENTER;
+            case 0x1d: return EVDEV_KEY_RIGHTCTRL;
+            case 0x35: return EVDEV_KEY_KPSLASH;
+            case 0x37: return EVDEV_KEY_SYSRQ;
+            case 0x38: return EVDEV_KEY_RIGHTALT;
+            case 0x46: return EVDEV_KEY_PAUSE;
+            case 0x47: return EVDEV_KEY_HOME;
+            case 0x48: return EVDEV_KEY_UP;
+            case 0x49: return EVDEV_KEY_PAGEUP;
+            case 0x4b: return EVDEV_KEY_LEFT;
+            case 0x4d: return EVDEV_KEY_RIGHT;
+            case 0x4f: return EVDEV_KEY_END;
+            case 0x50: return EVDEV_KEY_DOWN;
+            case 0x51: return EVDEV_KEY_PAGEDOWN;
+            case 0x52: return EVDEV_KEY_INSERT;
+            case 0x53: return EVDEV_KEY_DELETE;
+            case 0x5b: return EVDEV_KEY_LEFTMETA;
+            case 0x5c: return EVDEV_KEY_RIGHTMETA;
+            case 0x5d: return EVDEV_KEY_MENU;
+        }
+        return 0;
+    }
+
+    /* Set-1 scancodes match evdev for the base PC keyboard range */
+    if ((scan >= 0x01 && scan <= 0x53) || (scan >= 0x56 && scan <= 0x58))
+        return scan;
+    if (scan == 0x54)
+        return EVDEV_KEY_SYSRQ;
+    if (scan >= 0x64 && scan <= 0x6f)
+        return EVDEV_KEY_F13 + (scan - 0x64);
+    return 0;
+}
+
+static uint16_t win32_evdev_key(WORD vk, WORD scan, BOOL enhanced) {
+    uint16_t evdev;
+
+    /* Pause commonly shares the 0x45 scancode with Num Lock, so the virtual key decides it first */
+    if (vk == VK_PAUSE)
+        return EVDEV_KEY_PAUSE;
+
+    evdev = win32_evdev_from_set1_scancode(scan, enhanced);
+    if (evdev != 0)
+        return evdev;
+
+    switch (vk) {
+        case VK_SHIFT:    return scan == 0x36 ? EVDEV_KEY_RIGHTSHIFT : EVDEV_KEY_LEFTSHIFT;
+        case VK_CONTROL:  return enhanced ? EVDEV_KEY_RIGHTCTRL : EVDEV_KEY_LEFTCTRL;
+        case VK_MENU:     return enhanced ? EVDEV_KEY_RIGHTALT : EVDEV_KEY_LEFTALT;
+        case VK_LSHIFT:   return EVDEV_KEY_LEFTSHIFT;
+        case VK_RSHIFT:   return EVDEV_KEY_RIGHTSHIFT;
+        case VK_LCONTROL: return EVDEV_KEY_LEFTCTRL;
+        case VK_RCONTROL: return EVDEV_KEY_RIGHTCTRL;
+        case VK_LMENU:    return EVDEV_KEY_LEFTALT;
+        case VK_RMENU:    return EVDEV_KEY_RIGHTALT;
+        case VK_LWIN:     return EVDEV_KEY_LEFTMETA;
+        case VK_RWIN:     return EVDEV_KEY_RIGHTMETA;
+        case VK_APPS:     return EVDEV_KEY_MENU;
+        case VK_SNAPSHOT: return EVDEV_KEY_SYSRQ;
+        case VK_CAPITAL:  return EVDEV_KEY_CAPSLOCK;
+        case VK_NUMLOCK:  return EVDEV_KEY_NUMLOCK;
+        case VK_SCROLL:   return EVDEV_KEY_SCROLLLOCK;
+    }
+    if (vk >= VK_F13 && vk <= VK_F24)
+        return EVDEV_KEY_F13 + (vk - VK_F13);
+    return 0;
+}
+
+/* Sends CSI = Pk[;Pk...] K|k for the listed keys; caller holds g_pk_lock so reports go out in edge order */
+static void keyev_emit_locked(const uint16_t *keys, size_t count, int pressed) {
+    char buf[1024];
+    size_t pos;
+
+    if (count == 0 || !g_connected)
+        return;
+    pos = (size_t)snprintf(buf, sizeof(buf), "\x1b[=");
+    for (size_t i = 0; i < count; i++) {
+        int n = snprintf(buf + pos, sizeof(buf) - pos, "%s%u", i == 0 ? "" : ";", keys[i]);
+        if (n < 0 || (size_t)n >= sizeof(buf) - pos)
+            return;
+        pos += (size_t)n;
+    }
+    if (pos + 1 >= sizeof(buf))
+        return;
+    buf[pos++] = pressed ? 'K' : 'k';
+    if (conn_send(buf, pos, 1000) > 0)
+        g_bytes_sent += pos;
+}
+
+/* Current key modes: bit 0 = physical key reports on, bit 1 = typed bytes suppressed.  0 when not connected. */
+SYNCTERM_API int syncterm_get_key_modes(void) {
+    return g_connected ? (int)g_key_modes : 0;
+}
+
+/* One raw WM_KEYDOWN/WM_SYSKEYDOWN (pressed=1) or WM_KEYUP/WM_SYSKEYUP (pressed=0).  vk = wParam,
+ * scan = (lParam >> 16) & 0xff, extended = lParam bit 24.  Auto-repeat downs and releases of keys the board
+ * never saw pressed are dropped.  Returns 1 when a report was sent. */
+SYNCTERM_API int syncterm_key_event_win32(int vk, int scan, int extended, int pressed) {
+    uint16_t evdev;
+    int was;
+
+    if (!g_locks_initialized || !g_connected || !(g_key_modes & 1))
+        return 0;
+    evdev = win32_evdev_key((WORD)vk, (WORD)scan, extended != 0);
+    if (evdev == 0 || evdev >= PK_MAX_EVDEV)
+        return 0;
+
+    EnterCriticalSection(&g_pk_lock);
+    was = (g_pk_reported[evdev / 8] & (1 << (evdev % 8))) != 0;
+    if (was == (pressed != 0)) {
+        LeaveCriticalSection(&g_pk_lock);
+        return 0;
+    }
+    if (pressed)
+        g_pk_reported[evdev / 8] |= (uint8_t)(1 << (evdev % 8));
+    else
+        g_pk_reported[evdev / 8] &= (uint8_t)~(1 << (evdev % 8));
+    keyev_emit_locked(&evdev, 1, pressed);
+    LeaveCriticalSection(&g_pk_lock);
+    return 1;
+}
+
+/* Focus left the terminal: report every key the board still thinks is held as released, in one sequence
+ * (upstream's ciokey_focus_lost + cterm_pk_resync).  Otherwise an Alt-Tab mid-game leaves the player running. */
+SYNCTERM_API void syncterm_key_release_all(void) {
+    uint16_t batch[64];
+    size_t count = 0;
+
+    if (!g_locks_initialized)
+        return;
+    EnterCriticalSection(&g_pk_lock);
+    for (uint16_t evdev = 0; evdev < PK_MAX_EVDEV; evdev++) {
+        if (!(g_pk_reported[evdev / 8] & (1 << (evdev % 8))))
+            continue;
+        g_pk_reported[evdev / 8] &= (uint8_t)~(1 << (evdev % 8));
+        batch[count++] = evdev;
+        if (count == sizeof(batch) / sizeof(batch[0])) {
+            if (g_key_modes & 1)
+                keyev_emit_locked(batch, count, 0);
+            count = 0;
+        }
+    }
+    if (count > 0 && (g_key_modes & 1))
+        keyev_emit_locked(batch, count, 0);
+    LeaveCriticalSection(&g_pk_lock);
+}
+
 /* Send a single key code */
 SYNCTERM_API int syncterm_send_key(int keyCode) {
     if (!g_connected) {
@@ -564,7 +958,11 @@ SYNCTERM_API int syncterm_send_key(int keyCode) {
     }
 
     unsigned char c = (unsigned char)keyCode;
-    return conn_send(&c, 1, 1000);
+    int sent = conn_send(&c, 1, 1000);
+    if (sent > 0) {
+        g_bytes_sent += sent;
+    }
+    return sent;
 }
 
 /* Send a string */
@@ -585,13 +983,158 @@ SYNCTERM_API int syncterm_send_string(const char *str) {
     }
     int len = (int)str_len;
     int sent = conn_send(str, (size_t)len, 1000);
+    if (sent > 0) {
+        g_bytes_sent += sent;
+    }
 
     return sent;
 }
 
+/* Speed emulation vs. terminal detection. Boards detect ANSI by sending a query (CSI 6 n, CSI c ...) and waiting a
+   second or two for the reply. On a real line, everything before the query had already reached the caller when the
+   board sent it. Here the network delivers it all at once and the meter holds it back, so a query queued behind a
+   screenful of text was answered seconds late and boards (Mystic, for one) fell back to no graphics. So when a
+   complete query is waiting in the queue, everything up to and including it is delivered at once: the reply goes out
+   on time, and after whatever came before it (a CPR still reports the right cursor position).
+
+   Scans the queued raw bytes (for telnet these still carry IAC doubling, which never touches an escape sequence) and
+   returns how many to deliver so every complete query in the look-ahead window is answered, or 0 for none.
+   Caller holds g_lock. */
+static size_t find_pending_query_end(void) {
+    pthread_mutex_lock(&conn_inbuf.mutex);
+    size_t waiting = conn_buf_bytes(&conn_inbuf);
+    if (waiting == g_query_scan_waiting) {
+        /* Nothing new since a scan that found no query */
+        pthread_mutex_unlock(&conn_inbuf.mutex);
+        return 0;
+    }
+    size_t n = conn_buf_peek(&conn_inbuf, g_query_peek, sizeof(g_query_peek));
+    pthread_mutex_unlock(&conn_inbuf.mutex);
+
+    size_t end = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = g_query_peek[i];
+        if (c == 0x05) {
+            end = i + 1;  /* ENQ: answerback */
+            continue;
+        }
+        if (c != 0x1b || i + 1 >= n) {
+            continue;
+        }
+        unsigned char kind = g_query_peek[i + 1];
+        if (kind == '[') {
+            /* CSI: parameters, intermediates, final byte */
+            size_t j = i + 2;
+            bool dollar = false;
+            while (j < n && g_query_peek[j] >= 0x30 && g_query_peek[j] <= 0x3f) {
+                j++;
+            }
+            while (j < n && g_query_peek[j] >= 0x20 && g_query_peek[j] <= 0x2f) {
+                if (g_query_peek[j] == '$') {
+                    dollar = true;
+                }
+                j++;
+            }
+            if (j >= n) {
+                break;  /* the rest of it hasn't arrived yet */
+            }
+            unsigned char final = g_query_peek[j];
+            /* n: DSR / CPR (incl. SyncTERM's CSI = n)   c: device attributes   t: window reports   $p: DECRQM */
+            if (final == 'n' || final == 'c' || final == 't' || (final == 'p' && dollar)) {
+                end = j + 1;
+            }
+            i = j;
+        } else if (kind == '_' || kind == ']' || kind == 'P') {
+            /* APC / OSC / DCS strings (SyncTERM and xterm queries live here), ended by ST or BEL */
+            size_t j = i + 2;
+            while (j < n && g_query_peek[j] != 0x07
+                   && !(g_query_peek[j] == 0x1b && j + 1 < n && g_query_peek[j + 1] == '\\')) {
+                j++;
+            }
+            if (j >= n) {
+                break;
+            }
+            end = g_query_peek[j] == 0x07 ? j + 1 : j + 2;
+            i = end - 1;
+        }
+    }
+
+    if (end == 0) {
+        g_query_scan_waiting = waiting;
+    }
+    return end;
+}
+
+/* What cterm answered while the received text went through it (terminal queries), and any speed the board set. */
+struct terminal_feed {
+    char   ret[1024];
+    size_t ret_len;
+    int    speed;
+};
+
+/* trace_stream_feed's text callback: a run of ordinary received bytes, through the terminal emulator. */
+static void feed_terminal(const char *text, size_t len, void *ctx)
+{
+    struct terminal_feed *feed = (struct terminal_feed *)ctx;
+    char retbuf[256];
+    int speed = -1;
+    size_t ret_len;
+
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] == 0x07) {
+            g_bell_detected = 1;   /* (a TRACE binary frame never gets here, so its bytes can't ring the bell) */
+            break;
+        }
+    }
+    if (wpf_term_mode() == TERM_MODE_DUMB) {
+        /* Diag's dumb terminal (apc_bridge.c): no escape sequences, so each ESC is shown as ^[ and what follows it
+           as plain text; nothing is ever answered */
+        char out[512];
+        size_t n = 0;
+        for (size_t i = 0; i < len; i++) {
+            if (n + 2 > sizeof(out)) {
+                cterm_write(g_cterm, out, n, retbuf, sizeof(retbuf), &speed);
+                n = 0;
+            }
+            if (text[i] == 0x1b) {
+                out[n++] = '^';
+                out[n++] = '[';
+            } else {
+                out[n++] = text[i];
+            }
+        }
+        if (n > 0)
+            cterm_write(g_cterm, out, n, retbuf, sizeof(retbuf), &speed);
+        return;
+    }
+    memset(retbuf, 0, sizeof(retbuf));
+    ret_len = cterm_write(g_cterm, text, len, retbuf, sizeof(retbuf), &speed);
+    if (speed >= 0)
+        feed->speed = speed;
+    if (ret_len > 0) {
+        if (feed->ret_len + ret_len > sizeof(feed->ret)) {
+            /* A run of queries in one read: send what we have and carry on, rather than lose the rest */
+            if (feed->ret_len > 0 && conn_send(feed->ret, feed->ret_len, 1000) > 0)
+                g_bytes_sent += feed->ret_len;
+            feed->ret_len = 0;
+        }
+        if (ret_len <= sizeof(feed->ret)) {
+            memcpy(feed->ret + feed->ret_len, retbuf, ret_len);
+            feed->ret_len += ret_len;
+        }
+    }
+}
+
+
 /* Process incoming data and update terminal */
 /* Returns: bytes processed, or -100 if ZMODEM download detected, -101 if upload ready */
 SYNCTERM_API int syncterm_process_data(void) {
+    /* A screen copy waiting for the lock goes first (bounded, so a stuck one can't stop the connection) */
+    if (g_snapshot_waiting > 0) {
+        ULONGLONG until = GetTickCount64() + 20;
+        while (g_snapshot_waiting > 0 && GetTickCount64() < until)
+            SwitchToThread();
+    }
     EnterCriticalSection(&g_lock);
 
     if (!g_connected || !g_cterm) {
@@ -617,11 +1160,83 @@ SYNCTERM_API int syncterm_process_data(void) {
 
     /* Read up to 4KB at a time */
     unsigned char buffer[4096];
-    int len = conn_recv_upto(buffer, sizeof(buffer), 0);
+    size_t max_read = sizeof(buffer);
+
+    /* Modem speed emulation: deliver only the characters the emulated line has carried since the last call
+       (10 bits per character). The rest stays queued in the connection buffer, the way a real line holds it back.
+       The credit is capped at ~50 ms of data so a burst after a quiet spell doesn't blast out at once. -102 tells
+       the poll loop that data is waiting on the meter, so it keeps polling at the active rate. */
+    int bps = g_emulated_bps > 0 ? (int)g_emulated_bps : (int)g_host_bps;
+    bool query_flush = false;
+    if (bps > 0) {
+        int64_t now = get_current_time_ms();
+        double cps = bps / 10.0;
+        if (g_bps_last_ms == 0 || now < g_bps_last_ms) {
+            g_bps_last_ms = now;
+        }
+        g_bps_credit += (double)(now - g_bps_last_ms) * cps / 1000.0;
+        g_bps_last_ms = now;
+        double cap = cps * 0.05;
+        if (cap < 1.0) {
+            cap = 1.0;
+        }
+        if (g_bps_credit > cap) {
+            g_bps_credit = cap;
+        }
+
+        size_t query_end = find_pending_query_end();
+        if (query_end > 0) {
+            /* A terminal query is waiting: deliver through it now, unmetered (see find_pending_query_end) */
+            query_flush = true;
+            extern struct conn_api conn_api;
+            max_read = query_end;
+            if (conn_api.rx_parse_cb != NULL) {
+                max_read *= 2;  /* conn_recv_upto takes half the requested size in raw bytes when it has to expand */
+            }
+            if (max_read > sizeof(buffer) - 16) {
+                max_read = sizeof(buffer) - 16;
+            }
+        } else {
+            if (g_bps_credit < 1.0) {
+                LeaveCriticalSection(&g_lock);
+                return -102;
+            }
+            max_read = (size_t)g_bps_credit;
+            if (max_read > sizeof(buffer) - 16) {
+                max_read = sizeof(buffer) - 16;  /* leaves room to finish a ZMODEM header, below */
+            }
+        }
+    } else {
+        g_bps_credit = 0;
+        g_bps_last_ms = 0;
+    }
+
+    int len = conn_recv_upto(buffer, max_read, 0);
 
     if (len <= 0) {
         LeaveCriticalSection(&g_lock);
         return len;
+    }
+
+    if (bps > 0) {
+        if (!query_flush) {
+            g_bps_credit -= len;
+        }
+        g_query_scan_waiting = (size_t)-1;  /* the queue moved: look again next time */
+
+        /* ZMODEM detection needs ZDLE and the header type in the same buffer, with the ZPADs before them. A
+           metered read can stop in the middle of that, and the transfer would never auto-start. When the chunk
+           ends in a possible header start, pull the rest of the header in unmetered. */
+        int tail_start = len > 3 ? len - 3 : 0;
+        for (int i = tail_start; i < len; i++) {
+            if ((buffer[i] == 0x2a || buffer[i] == 0x18) && conn_data_waiting() > 0) {
+                int extra = conn_recv_upto(buffer + len, 16, 0);
+                if (extra > 0) {
+                    len += extra;
+                }
+                break;
+            }
+        }
     }
 
     /* Track bytes received */
@@ -648,15 +1263,22 @@ SYNCTERM_API int syncterm_process_data(void) {
         int zmodem_pos = zmodem_result.position;
         LOGI("ZMODEM detected at position %d, frame type 0x%02x", zmodem_pos, zmodem_result.frame_type);
 
-        /* Process any data before ZMODEM start through terminal */
+        /* Process any data before ZMODEM start through terminal (through the TRACE filter, like the normal path:
+           a binary frame that ended just before a transfer started must not reach cterm as stray bytes) */
         if (zmodem_pos > 0) {
-            char retbuf[256];
-            memset(retbuf, 0, sizeof(retbuf));
-            int speed = 0;
-            cterm_write(g_cterm, buffer, zmodem_pos, retbuf, sizeof(retbuf), &speed);
-            retbuf[sizeof(retbuf) - 1] = '\0';  /* Ensure null termination */
-            if (retbuf[0] != '\0') {
-                conn_send(retbuf, strlen(retbuf), 1000);
+            struct terminal_feed feed;
+            feed.ret_len = 0;
+            feed.speed = -1;
+            wpf_apc_attach(g_cterm);
+            keyev_attach(g_cterm);
+            mouse_bridge_attach(g_cterm);
+            trace_stream_feed((const char *)buffer, (size_t)zmodem_pos, feed_terminal, &feed);
+            keyev_sync_modes(g_cterm);
+            if (feed.speed >= 0) {
+                g_host_bps = feed.speed;  /* the board set its own speed (CSI * r) */
+            }
+            if (feed.ret_len > 0 && conn_send(feed.ret, feed.ret_len, 1000) > 0) {
+                g_bytes_sent += feed.ret_len;
             }
         }
 
@@ -695,16 +1317,9 @@ SYNCTERM_API int syncterm_process_data(void) {
         }
     }
 
-    /* Check for BEL character (0x07) before processing */
-    for (int i = 0; i < len; i++) {
-        if (buffer[i] == 0x07) {
-            g_bell_detected = 1;
-            break;
-        }
-    }
 
-    /* Scan for ESC]800; in buffer — TAP debug diagnostic */
-    for (int i = 0; i + 5 < len; i++) {
+    /* Scan for ESC]800; in buffer — TAP debug diagnostic (only while tracing) */
+    for (int i = 0; tap_debug_enabled() && i + 5 < len; i++) {
         if (buffer[i] == 0x1B && buffer[i+1] == ']' &&
             buffer[i+2] == '8' && buffer[i+3] == '0' &&
             buffer[i+4] == '0' && buffer[i+5] == ';') {
@@ -721,19 +1336,31 @@ SYNCTERM_API int syncterm_process_data(void) {
         }
     }
 
-    /* Normal processing through terminal emulator */
-    char retbuf[256];
-    memset(retbuf, 0, sizeof(retbuf));
-    int speed = 0;
+    /* Normal processing through terminal emulator. TRACE binary frames come out first (trace_bridge.c): cterm
+       would drop them (it only takes printable text inside an APC), so the filter queues them for the app and hands
+       the text around them to feed_terminal() in order. */
+    struct terminal_feed feed;
+    feed.ret_len = 0;
+    feed.speed = -1;
 
-    cterm_write(g_cterm, buffer, len, retbuf, sizeof(retbuf), &speed);
-    retbuf[sizeof(retbuf) - 1] = '\0';  /* Ensure null termination */
+    wpf_apc_attach(g_cterm);   /* SyncTERM:... APCs (cache, JXL images, audio) -- apc_bridge.c */
+    keyev_attach(g_cterm);     /* CSI = 1 h physical key reports -- see below */
+    mouse_bridge_attach(g_cterm);  /* CSI ? 1000 h mouse reports -- mouse_bridge.c */
+    trace_stream_feed((const char *)buffer, (size_t)len, feed_terminal, &feed);
+    keyev_sync_modes(g_cterm);
+    wpf_apc_poll();
+    if (feed.speed >= 0) {
+        g_host_bps = feed.speed;  /* the board set its own speed (CSI * r) */
+    }
+    char *retbuf = feed.ret;
+    size_t ret_len = feed.ret_len;
 
     LeaveCriticalSection(&g_lock);
 
-    /* Send any return data (e.g., terminal queries) */
-    if (retbuf[0] != '\0') {
-        conn_send(retbuf, strlen(retbuf), 1000);
+    /* Send any return data (e.g., terminal queries) — use explicit length
+     * instead of strlen() to handle binary data with embedded null bytes */
+    if (ret_len > 0 && conn_send(retbuf, ret_len, 1000) > 0) {
+        g_bytes_sent += ret_len;
     }
 
     return len;
@@ -775,15 +1402,38 @@ static int rgb_to_nearest_palette(uint32_t rgb, uint32_t *palette) {
     return best_idx;
 }
 
+/* Resolve a vmem_cell colour to a 24-bit RGB value.                          */
+/* This mirrors color_value() in bitmap_con.c, which is SyncTERM's own         */
+/* renderer: the CIOLIB_COLOR_RGB flag means the cell carries a literal 24-bit */
+/* colour (ESC[38;2;R;G;Bm and friends), anything else is an index into the    */
+/* palette. cterm fills vmem_cell.fg/bg from cterm->fg_color, which for legacy */
+/* content is exactly what attr2palette() produced from the DOS attribute      */
+/* byte — so for ordinary ANSI this returns the same colour the old            */
+/* legacy_attr path did, while extended colours now survive instead of being   */
+/* snapped to the nearest of 16.                                               */
+static uint32_t cell_colour_rgb(uint32_t col, uint32_t *pal) {
+    if (col & 0x80000000u)          /* CIOLIB_COLOR_RGB */
+        return col & 0x00FFFFFFu;
+    if (!pal)
+        return 0;
+    /* The wpf palette is 65536 entries, so a 16-bit index can never overrun. */
+    return pal[col & 0xFFFFu] & 0x00FFFFFFu;
+}
+
 /* Get screen buffer for rendering */
 /* Writes packed int array: [char | (attr << 8) | (fg << 16) | (bg << 24)] */
+/* When fgout/bgout are non-NULL they additionally receive the per-cell 24-bit */
+/* RGB colours, which is what the true-colour renderer consumes; the packed    */
+/* array keeps its 4-bit indices so existing callers are unaffected.           */
 /* Returns number of cells written */
-SYNCTERM_API int syncterm_get_screen_buffer(int *buffer, int buffer_len) {
+static int screen_buffer_impl(int *buffer, int *fgout, int *bgout, int buffer_len) {
     if (!buffer || buffer_len <= 0) {
         return 0;
     }
 
+    InterlockedIncrement(&g_snapshot_waiting);
     EnterCriticalSection(&g_lock);
+    InterlockedDecrement(&g_snapshot_waiting);
 
     wpf_ciolib_lock();
 
@@ -820,6 +1470,18 @@ SYNCTERM_API int syncterm_get_screen_buffer(int *buffer, int buffer_len) {
     /* When CIOLIB_COLOR_RGB flag (0x80000000) is set on vmem_cell.fg/bg,   */
     /* fall back to RGB-to-palette conversion for that component.           */
     /* Bit 23 (bit 7 of fg byte) carries the underline flag.               */
+    /* ⚠️ BRIGHT-BACKGROUND MODES: attribute bit 7 is NOT blink.
+     *
+     * `set_bright_bg` in cterm.c deliberately sets attr bit 7 in any CIOLIB_VIDEO_BGBRIGHT mode
+     * to mean "background colour 8-15", and the Commodore modes are BGBRIGHT|NOBLINK. Treating
+     * that bit as the ANSI blink attribute did two visible things on a PETSCII board:
+     *   1. every reverse-video cell flickered in step with the text-blink timer, which reads as
+     *      "the cursor is making the screen blink" — most PETSCII artwork is reverse-video blocks;
+     *   2. the background got masked down to 0-7, so colours came out plain wrong.
+     * So in a NOBLINK mode we keep the bright background AND strip the bit from the packed
+     * attribute, which is the only thing the managed renderer reads it for. */
+    const unsigned int blink_bit = wpf_ciolib_mode_no_blink() ? 0u : 0x80u;
+
     for (int i = 0; i < size; i++) {
         unsigned int ch = screen[i].ch & 0xFFu;
         unsigned int attr = screen[i].legacy_attr & 0xFFu;
@@ -844,7 +1506,21 @@ SYNCTERM_API int syncterm_get_screen_buffer(int *buffer, int buffer_len) {
             bg = (attr >> 4) & 0x0Fu;
         }
 
-        buffer[i] = (int)(ch | (attr << 8) | (fg << 16) | (bg << 24));
+        buffer[i] = (int)(ch | ((attr & ~(0x80u ^ blink_bit)) << 8) | (fg << 16) | (bg << 24));
+
+        /* True colour: hand the renderer the real 24-bit values. Where bit 7 really IS the DOS
+         * blink attribute it steals the background's intensity bit, so a blinking cell's
+         * background index is only 0-7 — mask before the palette lookup or a blinking cell
+         * renders on a bright background it never asked for. In a NOBLINK mode the bit means the
+         * opposite and must be left alone. (RGB backgrounds are literal and are never masked.) */
+        if (fgout)
+            fgout[i] = (int)cell_colour_rgb(screen[i].fg, pal);
+        if (bgout) {
+            uint32_t bgcol = screen[i].bg;
+            if (blink_bit && (attr & blink_bit) && !(bgcol & 0x80000000u))
+                bgcol &= 0x07u;
+            bgout[i] = (int)cell_colour_rgb(bgcol, pal);
+        }
     }
 
     wpf_ciolib_clear_dirty();
@@ -852,6 +1528,17 @@ SYNCTERM_API int syncterm_get_screen_buffer(int *buffer, int buffer_len) {
 
     LeaveCriticalSection(&g_lock);
     return size;
+}
+
+SYNCTERM_API int syncterm_get_screen_buffer(int *buffer, int buffer_len) {
+    return screen_buffer_impl(buffer, NULL, NULL, buffer_len);
+}
+
+/* True-colour variant: same packed cells, plus per-cell 24-bit fg/bg. All three
+ * arrays must hold at least buffer_len ints. One call so the dirty flag is
+ * cleared exactly once per frame. */
+SYNCTERM_API int syncterm_get_screen_buffer_rgb(int *buffer, int *fg, int *bg, int buffer_len) {
+    return screen_buffer_impl(buffer, fg, bg, buffer_len);
 }
 
 /* Get color palette */
@@ -905,6 +1592,26 @@ SYNCTERM_API int syncterm_is_cursor_visible(void) {
 /* Get cursor type: 0=hidden, 1=solid block, 2=normal underline */
 SYNCTERM_API int syncterm_get_cursor_type(void) {
     return wpf_ciolib_get_cursor_type();
+}
+
+/* Get cursor scanline start (top of cursor within cell) */
+SYNCTERM_API int syncterm_get_cursor_start(void) {
+    return wpf_ciolib_get_cursor_start();
+}
+
+/* Get cursor scanline end (bottom of cursor within cell) */
+SYNCTERM_API int syncterm_get_cursor_end(void) {
+    return wpf_ciolib_get_cursor_end();
+}
+
+/* Get whether cursor blinks (1=yes, 0=steady) */
+SYNCTERM_API int syncterm_get_cursor_blinks(void) {
+    return wpf_ciolib_get_cursor_blinks();
+}
+
+/* Get cursor foreground color as resolved 0x00RRGGBB (matching color_value(ciolib_fg)) */
+SYNCTERM_API int syncterm_get_ciolib_fg(void) {
+    return (int)wpf_ciolib_get_fg_color();
 }
 
 /* Check if screen is dirty (needs redraw) */
@@ -973,7 +1680,7 @@ SYNCTERM_API void syncterm_set_terminal_size(int width, int height) {
             /* Keep old scrollback and try to reinitialize with it */
             g_cterm = cterm_init(height, width, 1, 1,
                                  g_scrollback_lines, scrollback_cols,
-                                 g_scrollback, CTERM_EMULATION_ANSI_BBS);
+                                 g_scrollback, g_emulation);
             if (g_cterm) {
                 cterm_start(g_cterm);
             }
@@ -988,7 +1695,7 @@ SYNCTERM_API void syncterm_set_terminal_size(int width, int height) {
             free(old_scrollback);
             g_cterm = cterm_init(height, width, 1, 1,
                                  g_scrollback_lines, scrollback_cols,
-                                 g_scrollback, CTERM_EMULATION_ANSI_BBS);
+                                 g_scrollback, g_emulation);
             if (g_cterm) {
                 cterm_start(g_cterm);
             } else {
@@ -1038,15 +1745,18 @@ SYNCTERM_API int syncterm_set_font(const char *fontName) {
         strncpy(g_bbs_config.font, fontName, sizeof(g_bbs_config.font) - 1);
         g_bbs_config.font[sizeof(g_bbs_config.font) - 1] = '\0';
 
-        /* Track current font for bitmap rendering */
-        g_current_font_id = font_id;
-
-        /* Set the font in ciolib (font_id, force=1, font_num=0 for primary) */
+        /* Set the font in ciolib (font_id, force=1, font_num=0 for default+primary) */
         int result = ciolib_setfont(font_id, 1, 0);
         LOGI("setfont: '%s' (id=%d) result=%d", fontName, font_id, result);
 
+        /* cterm snapshots getfont(1) into altfont[] at init and re-applies altfont on
+           every write, so a cterm created before this call (screen-mode change) would
+           keep flipping back to the old font. Keep its primary slot in step. */
+        if (result && g_cterm)
+            g_cterm->altfont[0] = font_id;
+
         LeaveCriticalSection(&g_lock);
-        return result == 0 ? 1 : 0;
+        return result;
     }
 
     LOGE("Font not found: %s", fontName);
@@ -1061,19 +1771,74 @@ SYNCTERM_API int syncterm_set_font_by_id(int fontId) {
     }
 
     EnterCriticalSection(&g_lock);
-    g_current_font_id = fontId;
 
-    /* Also set in ciolib */
+    /* Set in ciolib — wpf_setfont updates g_current_font_id for us */
     int result = ciolib_setfont(fontId, 1, 0);
     LOGI("setfont by id: %d result=%d", fontId, result);
+    if (result && g_cterm)
+        g_cterm->altfont[0] = fontId;
 
     LeaveCriticalSection(&g_lock);
-    return result == 0 ? 1 : 0;
+    return result;
+}
+
+/**
+ * The font the TERMINAL is using, which is `cterm->altfont[0]` and NOT the live ciolib font.
+ *
+ * ⚠️ **THIS DISTINCTION IS THE WHOLE BUG BEHIND "PETSCII CASE MODE DOES NOTHING".**
+ * `cterm_write` saves the host's fonts at entry, installs `cterm->altfont[]`, processes the data,
+ * and RESTORES the saved fonts before returning. So a font change made *during* the call — which is
+ * exactly what the PETSCII 0x0E / 0x8E case-switch does — has already been undone by the time
+ * cterm_write returns. Upstream SyncTERM never notices because bitmap_con draws inside that window;
+ * we poll from managed code afterwards, so we must read the value that PERSISTS.
+ *
+ * `cterm->altfont[0]` is that value: the PETSCII handler assigns it alongside its `setfont` call,
+ * `cterm_init` seeds it from the host font, and `syncterm_set_font` keeps it in step.
+ */
+static int resolved_font_id(void) {
+    if (g_cterm) {
+        int f = g_cterm->altfont[0];
+        if (f >= 0 && f < 256 && conio_fontdata[f].desc != NULL)
+            return f;
+    }
+    return g_current_font_id;
 }
 
 /* Get current font ID (polled by C# to detect BBS-driven font changes) */
 SYNCTERM_API int syncterm_get_current_font_id(void) {
-    return g_current_font_id;
+    return resolved_font_id();
+}
+
+/* Destroy and recreate cterm with fresh state (caller holds g_lock). */
+static void recreate_cterm_locked(void) {
+    if (!(g_cterm && g_initialized))
+        return;
+
+    cterm_end(g_cterm, 0);
+    g_cterm = NULL;
+
+    /* Clear and reuse existing scrollback buffer */
+    if (g_scrollback) {
+        int scrollback_cols = g_term_width > 132 ? g_term_width : 132;
+        size_t scrollback_alloc_size;
+        if (validate_alloc_size(g_scrollback_lines, scrollback_cols,
+                                 sizeof(struct vmem_cell), &scrollback_alloc_size) &&
+            scrollback_alloc_size <= MAX_SCROLLBACK_BYTES) {
+            memset(g_scrollback, 0, scrollback_alloc_size);
+        }
+    }
+
+    /* Recreate cterm with fresh state */
+    int scrollback_cols = g_term_width > 132 ? g_term_width : 132;
+    g_cterm = cterm_init(g_term_height, g_term_width, 1, 1,
+                         g_scrollback_lines, scrollback_cols,
+                         g_scrollback, g_emulation);
+    if (g_cterm) {
+        cterm_start(g_cterm);
+        LOGI("Terminal reset: %dx%d (fresh cterm, emulation %d)", g_term_width, g_term_height, g_emulation);
+    } else {
+        LOGE("Failed to recreate cterm during reset");
+    }
 }
 
 /* Clear the screen and reset terminal state for a fresh connection.
@@ -1081,32 +1846,7 @@ SYNCTERM_API int syncterm_get_current_font_id(void) {
 SYNCTERM_API void syncterm_clear_screen(void) {
     EnterCriticalSection(&g_lock);
     if (g_cterm && g_initialized) {
-        /* Destroy old cterm to fully reset terminal state */
-        cterm_end(g_cterm, 0);
-        g_cterm = NULL;
-
-        /* Clear and reuse existing scrollback buffer */
-        if (g_scrollback) {
-            int scrollback_cols = g_term_width > 132 ? g_term_width : 132;
-            size_t scrollback_alloc_size;
-            if (validate_alloc_size(g_scrollback_lines, scrollback_cols,
-                                     sizeof(struct vmem_cell), &scrollback_alloc_size) &&
-                scrollback_alloc_size <= MAX_SCROLLBACK_BYTES) {
-                memset(g_scrollback, 0, scrollback_alloc_size);
-            }
-        }
-
-        /* Recreate cterm with fresh state */
-        int scrollback_cols = g_term_width > 132 ? g_term_width : 132;
-        g_cterm = cterm_init(g_term_height, g_term_width, 1, 1,
-                             g_scrollback_lines, scrollback_cols,
-                             g_scrollback, CTERM_EMULATION_ANSI_BBS);
-        if (g_cterm) {
-            cterm_start(g_cterm);
-            LOGI("Terminal reset: %dx%d (fresh cterm)", g_term_width, g_term_height);
-        } else {
-            LOGE("Failed to recreate cterm during reset");
-        }
+        recreate_cterm_locked();
     } else if (g_cterm) {
         cterm_clearscreen(g_cterm, 7);
     }
@@ -1120,6 +1860,16 @@ SYNCTERM_API void syncterm_push_input(const uint8_t *data, int len) {
     wpf_ciolib_push_input_buffer((const unsigned char *)data, len);
 }
 
+/* SSH blank login (call before every connect): 1 = log in with no credentials and never prompt, for boards that
+   log the caller in inside the BBS (Rainwire); a board that wants a password fails with a message saying so.
+   0 = the username/password given to syncterm_connect, as always. See ssh_blank_login in ssh.c. */
+SYNCTERM_API void syncterm_set_ssh_blank_login(int on) {
+    EnterCriticalSection(&g_lock);
+    g_ssh_blank_login = on ? 1 : 0;
+    LOGI("SSH blank login set to: %d", g_ssh_blank_login);
+    LeaveCriticalSection(&g_lock);
+}
+
 /* Set hide status line option (call before connect) */
 SYNCTERM_API void syncterm_set_hide_status_line(int hide) {
     EnterCriticalSection(&g_lock);
@@ -1129,7 +1879,7 @@ SYNCTERM_API void syncterm_set_hide_status_line(int hide) {
 }
 
 /* Set screen mode option (call before connect) */
-/* WPF mode indices: 0=80x25, 1=80x30, 2=80x40, 3=80x50, 4=132x25, 5=132x30, 6=132x40, 7=132x50 */
+/* WPF mode indices: 0=80x25, 1=80x30, 2=80x40, 3=80x50, 4=132x25, 5=132x30, 6=132x40, 7=132x50, 8=132x60 */
 /* These must be mapped to native SyncTERM SCREEN_MODE_* enum values. */
 static const int wpf_to_native_screen_mode[] = {
     SCREEN_MODE_80X25,   /* WPF 0 -> 80x25 */
@@ -1140,6 +1890,10 @@ static const int wpf_to_native_screen_mode[] = {
     SCREEN_MODE_132X30,  /* WPF 5 -> 132x30 */
     SCREEN_MODE_132X43,  /* WPF 6 -> 132x40 (closest: 132x43) */
     SCREEN_MODE_132X50,  /* WPF 7 -> 132x50 */
+    SCREEN_MODE_132X60,  /* WPF 8 -> 132x60 */
+    SCREEN_MODE_C64,     /* WPF 9 -> Commodore 64 40x25 (PETSCII) */
+    SCREEN_MODE_C128_40, /* WPF 10 -> Commodore 128 40x25 (PETSCII) */
+    SCREEN_MODE_C128_80, /* WPF 11 -> Commodore 128 80x25 (PETSCII) */
 };
 #define WPF_SCREEN_MODE_COUNT (sizeof(wpf_to_native_screen_mode) / sizeof(wpf_to_native_screen_mode[0]))
 
@@ -1150,6 +1904,34 @@ SYNCTERM_API void syncterm_set_screen_mode(int mode) {
     }
     g_screen_mode = wpf_to_native_screen_mode[mode];
     LOGI("Screen mode set to: WPF %d -> native %d", mode, g_screen_mode);
+
+    /* Derive the cterm emulation and the explicit ciolib video mode from the screen
+       mode, the same way bbslist.c's get_emulation() does upstream. */
+    {
+        int emulation = CTERM_EMULATION_ANSI_BBS;
+        int vmode = -1;
+        switch (g_screen_mode) {
+            case SCREEN_MODE_C64:     emulation = CTERM_EMULATION_PETASCII; vmode = C64_40X25;  break;
+            case SCREEN_MODE_C128_40: emulation = CTERM_EMULATION_PETASCII; vmode = C128_40X25; break;
+            case SCREEN_MODE_C128_80: emulation = CTERM_EMULATION_PETASCII; vmode = C128_80X25; break;
+            default: break;
+        }
+        /* ⚠️ UNCONDITIONAL — do NOT put this back behind an "only if the mode changed" test.
+         *
+         * Nothing resets the native side between connections: syncterm_init() early-returns once
+         * g_initialized is set and no client calls the cleanup that WOULD reset g_emulation and
+         * the vmode override. So on a SECOND connection to the same board both already match, the
+         * change test came out false, and cterm was NOT recreated — it carried the previous
+         * session's c64reversemode / attribute / cursor / margins straight into the new one, which
+         * on a PETSCII board draws as corrupt artwork (seen on Android 2026-09-04).
+         * set_screen_mode is only ever called from the connect path, so applying the mode's
+         * starting state every time is exactly right. */
+        g_emulation = emulation;
+        wpf_ciolib_set_video_mode(vmode);
+
+        /* cterm caches emulation and the mode's default attribute at init time */
+        recreate_cterm_locked();
+    }
     LeaveCriticalSection(&g_lock);
 }
 
@@ -1186,6 +1968,17 @@ SYNCTERM_API int syncterm_get_status_info(char *buffer, int buffer_len) {
     return len;
 }
 
+/* Modem speed emulation: the user's setting in bps, 0 = full speed (a board's own CSI * r still applies) */
+SYNCTERM_API void syncterm_set_emulated_bps(int bps) {
+    g_emulated_bps = bps > 0 ? bps : 0;
+}
+
+/* The speed incoming data is actually metered at: the user's setting, else the board's, 0 = full speed */
+SYNCTERM_API int syncterm_get_effective_bps(void) {
+    int user = g_emulated_bps;
+    return user > 0 ? user : (int)g_host_bps;
+}
+
 /* Get connection statistics */
 /* Writes 4 int64s: [bytes_sent, bytes_received, connect_time_ms, current_time_ms] */
 /* Returns 1 on success */
@@ -1214,33 +2007,41 @@ SYNCTERM_API int syncterm_get_font_bitmap(uint8_t *buffer, int buffer_len) {
 
     EnterCriticalSection(&g_lock);
 
-    LOGI("syncterm_get_font_bitmap: current_font_id=%d", g_current_font_id);
+    const int font_id = resolved_font_id();
+    LOGI("syncterm_get_font_bitmap: font_id=%d (altfont-resolved)", font_id);
 
     /* Find font with 8x16 data */
     const char *bitmap_data = NULL;
     int font_height = 16;
 
     /* First try current font */
-    if (g_current_font_id >= 0 && g_current_font_id < 256) {
-        const char *desc = conio_fontdata[g_current_font_id].desc;
-        LOGI("Font %d desc: %s", g_current_font_id, desc ? desc : "(null)");
-        LOGI("Font %d 8x16: %p, 8x14: %p, 8x8: %p", g_current_font_id,
-             (const void *)conio_fontdata[g_current_font_id].eight_by_sixteen,
-             (const void *)conio_fontdata[g_current_font_id].eight_by_fourteen,
-             (const void *)conio_fontdata[g_current_font_id].eight_by_eight);
+    if (font_id >= 0 && font_id < 256) {
+        const char *desc = conio_fontdata[font_id].desc;
+        LOGI("Font %d desc: %s", font_id, desc ? desc : "(null)");
+        LOGI("Font %d 8x16: %p, 8x14: %p, 8x8: %p", font_id,
+             (const void *)conio_fontdata[font_id].eight_by_sixteen,
+             (const void *)conio_fontdata[font_id].eight_by_fourteen,
+             (const void *)conio_fontdata[font_id].eight_by_eight);
 
-        if (conio_fontdata[g_current_font_id].eight_by_sixteen != NULL) {
-            bitmap_data = conio_fontdata[g_current_font_id].eight_by_sixteen;
-            font_height = 16;
-            LOGI("Using 8x16 font from font %d", g_current_font_id);
-        } else if (conio_fontdata[g_current_font_id].eight_by_fourteen != NULL) {
-            bitmap_data = conio_fontdata[g_current_font_id].eight_by_fourteen;
-            font_height = 14;
-            LOGI("Using 8x14 font from font %d", g_current_font_id);
-        } else if (conio_fontdata[g_current_font_id].eight_by_eight != NULL) {
-            bitmap_data = conio_fontdata[g_current_font_id].eight_by_eight;
+        /* Commodore/Atari modes are natively 8x8 (320x200); use that slot first so the
+           picture keeps the machine's real geometry instead of the row-doubled 8x16. */
+        int mode_h = wpf_ciolib_get_mode_char_height();
+        if (mode_h == 8 && conio_fontdata[font_id].eight_by_eight != NULL) {
+            bitmap_data = conio_fontdata[font_id].eight_by_eight;
             font_height = 8;
-            LOGI("Using 8x8 font from font %d", g_current_font_id);
+            LOGI("Using 8x8 font from font %d (mode native)", font_id);
+        } else if (conio_fontdata[font_id].eight_by_sixteen != NULL) {
+            bitmap_data = conio_fontdata[font_id].eight_by_sixteen;
+            font_height = 16;
+            LOGI("Using 8x16 font from font %d", font_id);
+        } else if (conio_fontdata[font_id].eight_by_fourteen != NULL) {
+            bitmap_data = conio_fontdata[font_id].eight_by_fourteen;
+            font_height = 14;
+            LOGI("Using 8x14 font from font %d", font_id);
+        } else if (conio_fontdata[font_id].eight_by_eight != NULL) {
+            bitmap_data = conio_fontdata[font_id].eight_by_eight;
+            font_height = 8;
+            LOGI("Using 8x8 font from font %d", font_id);
         }
     }
 
@@ -1479,7 +2280,21 @@ SYNCTERM_API int syncterm_check_bell(void) {
 /* Audio command functions (OSC 800 protocol) */
 
 /* Debug file logging for TAP audio pipeline diagnostics */
+/* The TAP+ trace opens, writes and closes tap_native_debug.log several times per command, which stalls a board
+ * streaming tile commands (and grew that file to 190 MB). Only when TERMINATOR_TAP_DEBUG is set (not "0"). */
+static int tap_debug_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        char value[8];
+        DWORD n = GetEnvironmentVariableA("TERMINATOR_TAP_DEBUG", value, sizeof(value));
+        enabled = (n > 0 && n < sizeof(value) && value[0] != '0') ? 1 : 0;
+    }
+    return enabled;
+}
+
 static void tap_debug_log(const char *fmt, ...) {
+    if (!tap_debug_enabled())
+        return;
     if (g_tap_logpath[0] == '\0') {
         /* Try multiple paths */
         char buf[512];
@@ -1646,10 +2461,16 @@ SYNCTERM_API int syncterm_get_scrollback_info(int *info) {
 /* offset: lines back from most recent (0 = most recent scrollback line) */
 /* count: number of lines to retrieve */
 /* Returns cells written to buffer, or 0 if invalid */
-SYNCTERM_API int syncterm_get_scrollback_buffer(int offset, int count, int *buffer, int buffer_len) {
+static int scrollback_buffer_impl(int offset, int count, int *buffer,
+                                  int *fgout, int *bgout, int buffer_len) {
     if (!buffer || buffer_len <= 0) {
         return 0;
     }
+
+    /* Bright-background modes: attr bit 7 is background brightness, not blink.
+     * See the long note in screen_buffer_impl — history must follow the same rule or scrolling
+     * back through a PETSCII session recolours it. */
+    const unsigned int blink_bit = wpf_ciolib_mode_no_blink() ? 0u : 0x80u;
 
     EnterCriticalSection(&g_lock);
 
@@ -1705,6 +2526,11 @@ SYNCTERM_API int syncterm_get_scrollback_buffer(int offset, int count, int *buff
     struct vmem_cell *scrollback = g_cterm->scrollback;
     int arr_idx = 0;
 
+    /* Palette for resolving indexed colours. The array itself is allocated once
+     * in wpf_state and never moves, so taking the pointer here is safe; only its
+     * contents can change under us, and a one-frame-stale palette is harmless. */
+    uint32_t *pal = wpf_ciolib_get_palette();
+
     for (int line = 0; line < count; line++) {
         /* Calculate ring buffer index for this line */
         /* We're reading 'offset + line' lines back from the most recent */
@@ -1757,7 +2583,19 @@ SYNCTERM_API int syncterm_get_scrollback_buffer(int offset, int count, int *buff
             if (cell->flags & VMEM_FLAG_UNDERLINE)
                 fg |= 0x80u;
             unsigned int bg = cell->bg & 0x0Fu;
-            buffer[arr_idx++] = (int)(ch | (attr << 8) | (fg << 16) | (bg << 24));
+            buffer[arr_idx] = (int)(ch | ((attr & ~(0x80u ^ blink_bit)) << 8) | (fg << 16) | (bg << 24));
+
+            /* True colour, same rule as the live screen — history keeps its real
+             * colours because the scrollback is stored as whole vmem_cells. */
+            if (fgout)
+                fgout[arr_idx] = (int)cell_colour_rgb(cell->fg, pal);
+            if (bgout) {
+                uint32_t bgcol = cell->bg;
+                if (blink_bit && (attr & blink_bit) && !(bgcol & 0x80000000u))
+                    bgcol &= 0x07u;
+                bgout[arr_idx] = (int)cell_colour_rgb(bgcol, pal);
+            }
+            arr_idx++;
         }
         /* Check if we filled the array (outer loop break) */
         if (arr_idx >= size) {
@@ -1767,6 +2605,16 @@ SYNCTERM_API int syncterm_get_scrollback_buffer(int offset, int count, int *buff
 
     LeaveCriticalSection(&g_lock);
     return arr_idx;
+}
+
+SYNCTERM_API int syncterm_get_scrollback_buffer(int offset, int count, int *buffer, int buffer_len) {
+    return scrollback_buffer_impl(offset, count, buffer, NULL, NULL, buffer_len);
+}
+
+/* True-colour variant — see syncterm_get_screen_buffer_rgb. */
+SYNCTERM_API int syncterm_get_scrollback_buffer_rgb(int offset, int count, int *buffer,
+                                                    int *fg, int *bg, int buffer_len) {
+    return scrollback_buffer_impl(offset, count, buffer, fg, bg, buffer_len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1817,6 +2665,23 @@ SYNCTERM_API int syncterm_debug_dump_screen(const char *filepath, int num_rows) 
 
     fclose(f);
     return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* SSH Debug Log functions                                             */
+/* ------------------------------------------------------------------ */
+
+/* Defined in wpf_stubs.c (forward-declared near syncterm_connect as well) */
+extern int  ssh_debug_get_log(char *buf, int buflen);
+
+/* Get accumulated SSH debug log — returns bytes written */
+SYNCTERM_API int syncterm_get_ssh_debug_log(char *buffer, int bufferLen) {
+    return ssh_debug_get_log(buffer, bufferLen);
+}
+
+/* Clear the SSH debug log */
+SYNCTERM_API void syncterm_clear_ssh_debug_log(void) {
+    ssh_debug_clear_log();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1873,4 +2738,13 @@ SYNCTERM_API int syncterm_get_sixel_buffer(int *buffer, int buffer_len) {
 
     wpf_ciolib_unlock();
     return total_pixels;
+}
+
+/* Copy only the pixel layer's changed rectangle straight into the app's bitmap back buffer (dest_w x dest_h,
+ * dest_stride pixels per row); full = everything. Returns pixels copied, 0 for nothing, -1 when the layer
+ * isn't dest's size (*bw x *bh is the size to re-create the bitmap at). */
+SYNCTERM_API int syncterm_copy_sixel_pixels(uint32_t *dest, int dest_w, int dest_h, int dest_stride, int full,
+                                            int *x, int *y, int *w, int *h, int *bw, int *bh) {
+    if (!x || !y || !w || !h || !bw || !bh) return 0;
+    return wpf_ciolib_copy_dirty_pixels(dest, dest_w, dest_h, dest_stride, full, x, y, w, h, bw, bh);
 }

@@ -1,0 +1,131 @@
+<Window x:Class="TERMinator.Windows.Views.HelpWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="TERMinator Help"
+        Width="720" Height="640"
+        MinWidth="480" MinHeight="320"
+        ResizeMode="CanResize"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        Style="{StaticResource RetroWindow}">
+
+    <Window.Resources>
+        <Style x:Key="HelpSection" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource AccentAmberBrush}" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="Margin" Value="0,18,0,8" />
+        </Style>
+        <Style x:Key="HelpSubsection" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource AccentCyanBrush}" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="Margin" Value="0,10,0,5" />
+        </Style>
+        <Style x:Key="HelpBullet" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="Margin" Value="14,0,0,4" />
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="24,18,24,18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <TextBlock Grid.Row="0"
+                   Text="TERMINATOR HELP"
+                   FontSize="16" FontWeight="Bold"
+                   Foreground="{StaticResource AccentAmberBrush}"
+                   Margin="0,0,0,4" />
+
+        <ScrollViewer Grid.Row="1"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled"
+                      Padding="0,0,8,0">
+            <StackPanel>
+                <TextBlock Text="TERMINAL CONTROLS" Style="{StaticResource HelpSection}" />
+                <TextBlock Text="Keyboard" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Standard keyboard input is sent straight to the BBS." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Ctrl+C / Ctrl+V - copy the selection / paste" Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Ctrl+Shift+A - select the whole screen" Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Alt+Enter - toggle full screen" Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Alt+I - send the saved login" Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Ctrl+Shift+S - take a BBS snapshot" Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Esc, Tab and Ctrl+key are sent to the BBS untouched" Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Selection and URLs" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Drag with the left mouse button to select text." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Click a URL shown on screen to open it in your browser." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Scrollback" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Scroll the wheel up to browse the history, down to return to the live session." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="A SCROLLBACK banner shows how many lines back you are." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Status bar" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Shows the BBS name, connection time, screen mode and transfer stats." Style="{StaticResource HelpBullet}" />
+
+                <TextBlock Text="CRT AND SCANLINE EFFECTS" Style="{StaticResource HelpSection}" />
+                <TextBlock Text="Turning it on" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="View menu &gt; CRT / Scanline Effect... then tick Enable CRT effect." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="The window is modeless: leave it open and dial the look in against live ANSI art." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Twelve presets, from Subtle Scanlines to Worn Out Tube." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="RESET restores the factory look and leaves the on/off switch alone." Style="{StaticResource HelpBullet}" />
+
+                <TextBlock Text="SESSION LOGGING" Style="{StaticResource HelpSection}" />
+                <TextBlock Text="Recording a transcript" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Call &gt; Log Session while connected. It stays ticked while a transcript is being written." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Untick it to stop." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Logs are named after the BBS and the time, in the folder set in Preferences." Style="{StaticResource HelpBullet}" />
+
+                <TextBlock Text="FILE TRANSFER" Style="{StaticResource HelpSection}" />
+                <TextBlock Text="ZMODEM" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Downloads start on their own when the BBS begins a ZMODEM send." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="To upload: start the receive on the BBS first, then Transfer &gt; Send File (ZMODEM)." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="XMODEM / YMODEM" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Nothing is auto-detected. Start the transfer on the BBS first, then pick the SAME protocol here." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Transfer &gt; Send with X/YMODEM - XMODEM (128-byte), XMODEM (1K), YMODEM." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Transfer &gt; Receive with X/YMODEM - XMODEM, YMODEM, YMODEM-G." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="XMODEM carries no filename, so a receive asks where to save before it starts." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="128-byte blocks are listed first because many 8-bit boards accept nothing else." Style="{StaticResource HelpBullet}" />
+
+                <TextBlock Text="PHONEBOOK" Style="{StaticResource HelpSection}" />
+                <TextBlock Text="Managing connections" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="File &gt; Phonebook... opens your BBS list." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Drag a tile to reorder the list." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Snapshots taken during a session appear as the tile thumbnail." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Switch between List, Small, Medium and Large layouts from the toolbar." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Import and export" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="File &gt; Export Phonebook... writes a .zip of your connections and their snapshots, or a plain .xml." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="File &gt; Import Phonebook... reads either back, and asks whether to merge or replace." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="The format is shared with the macOS and Linux clients." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Passwords are NEVER exported - they stay in the Windows credential store." Style="{StaticResource HelpBullet}" />
+
+                <TextBlock Text="CONNECTIONS" Style="{StaticResource HelpSection}" />
+                <TextBlock Text="Protocols" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Telnet, Raw, SSH, Telnet over SSL, and WebSocket (plain or secure)." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Raw is a plain 8-bit socket with no telnet negotiation." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Credentials" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Saved passwords are held in the Windows credential store, not the phonebook." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Leave the password blank when editing to keep the existing one." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Call &gt; Show SSH Debug Log shows the negotiation log after a failed SSH connection." Style="{StaticResource HelpBullet}" />
+
+                <TextBlock Text="SETTINGS" Style="{StaticResource HelpSection}" />
+                <TextBlock Text="Preferences" Style="{StaticResource HelpSubsection}" />
+                <TextBlock Text="Bell sound: pick from 30 vintage tones, or switch it off." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Terminal: default font and screen mode for new connections." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="TAP+: BBS background music, and the audio cache limit." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="File transfer: download folder and ZMODEM auto-detect." Style="{StaticResource HelpBullet}" />
+                <TextBlock Text="Session logging: where transcripts are written." Style="{StaticResource HelpBullet}" />
+            </StackPanel>
+        </ScrollViewer>
+
+        <Button Grid.Row="2"
+                x:Name="CloseButton"
+                Content="CLOSE"
+                Click="CloseButton_Click"
+                Style="{StaticResource AmberButton}"
+                Width="110"
+                HorizontalAlignment="Right"
+                Margin="0,14,0,0" />
+    </Grid>
+</Window>

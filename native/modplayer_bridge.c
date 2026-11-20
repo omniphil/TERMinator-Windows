@@ -193,6 +193,18 @@ SYNCTERM_API void syncterm_mod_set_volume(float volume) {
 }
 
 /**
+ * Restart module from the beginning
+ */
+SYNCTERM_API void syncterm_mod_restart(void) {
+    ensure_lock_initialized();
+    EnterCriticalSection(&g_mod_lock);
+    if (g_mod_ctx && g_mod_playing) {
+        xmp_restart_module(g_mod_ctx);
+    }
+    LeaveCriticalSection(&g_mod_lock);
+}
+
+/**
  * Check if a module is currently playing
  * Returns: 1 if playing, 0 if not
  */

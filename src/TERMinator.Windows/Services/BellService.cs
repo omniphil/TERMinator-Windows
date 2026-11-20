@@ -81,58 +81,89 @@ public class BellService : IDisposable
         "Uses your system's default notification sound"
     ];
 
-    private WaveOutEvent? _waveOut;
+    private BufferedWaveProvider? _bufferedProvider;
+    private ISampleProvider? _input; // _bufferedProvider as it goes into AudioOutput.Effects
     private bool _disposed;
+
+    // Pre-cached waveform to avoid regeneration latency on each play
+    private int _cachedIndex = -1;
+    private float _cachedVolume = -1f;
+    private byte[]? _cachedWavBytes;
+
+    /// <summary>
+    /// Ensure the audio device is open and ready. Call at startup to pre-warm,
+    /// or it will be called lazily on first play.
+    /// Keeping the device open eliminates ~200-300ms device-open latency.
+    /// </summary>
+    public void WarmUp() => EnsureDeviceReady();
+
+    private void EnsureDeviceReady()
+    {
+        if (_input != null && _bufferedProvider != null) return;
+
+        Stop();
+        _bufferedProvider = new BufferedWaveProvider(new WaveFormat(SampleRate, 16, 1))
+        {
+            BufferLength = SampleRate * 2 * 2, // 2 seconds max
+            DiscardOnBufferOverflow = true
+        };
+        // ReadFully (the default) keeps it in the mixer as silence until we add samples
+        _input = AudioOutput.Conform(_bufferedProvider.ToSampleProvider());
+        AudioOutput.Effects.Add(_input);
+    }
 
     public void PlayBell(int index, float volume)
     {
-        Stop();
-
         if (index == 29)
         {
             SystemSounds.Beep.Play();
             return;
         }
 
-        var samples = GenerateBell(index);
-        if (samples == null || samples.Length == 0)
+        // Use cached waveform if same bell and volume
+        if (_cachedWavBytes == null || index != _cachedIndex || Math.Abs(volume - _cachedVolume) > 0.001f)
         {
-            SystemSounds.Beep.Play();
-            return;
+            var samples = GenerateBell(index);
+            if (samples == null || samples.Length == 0)
+            {
+                SystemSounds.Beep.Play();
+                return;
+            }
+
+            if (volume < 1.0f)
+            {
+                for (int i = 0; i < samples.Length; i++)
+                    samples[i] = (short)(samples[i] * volume);
+            }
+
+            _cachedWavBytes = new byte[samples.Length * 2];
+            Buffer.BlockCopy(samples, 0, _cachedWavBytes, 0, _cachedWavBytes.Length);
+            _cachedIndex = index;
+            _cachedVolume = volume;
         }
 
-        if (volume < 1.0f)
-        {
-            for (int i = 0; i < samples.Length; i++)
-                samples[i] = (short)(samples[i] * volume);
-        }
-
-        PlaySamples(samples);
+        EnsureDeviceReady();
+        // Clear any previous bell still in the buffer so rapid presses don't stack
+        _bufferedProvider!.ClearBuffer();
+        _bufferedProvider.AddSamples(_cachedWavBytes!, 0, _cachedWavBytes!.Length);
     }
 
     public void Stop()
     {
-        try { _waveOut?.Stop(); } catch { /* ignore */ }
-        try { _waveOut?.Dispose(); } catch { /* ignore */ }
-        _waveOut = null;
+        if (_input != null)
+            AudioOutput.Effects.Remove(_input);
+        _input = null;
+        _bufferedProvider = null;
     }
 
-    private void PlaySamples(short[] samples)
+    /// <summary>
+    /// Invalidate the cached waveform so the next PlayBell regenerates it.
+    /// Call when bell settings change.
+    /// </summary>
+    public void InvalidateCache()
     {
-        var bytes = new byte[samples.Length * 2];
-        Buffer.BlockCopy(samples, 0, bytes, 0, bytes.Length);
-
-        var ms = new MemoryStream(bytes);
-        var raw = new RawSourceWaveStream(ms, new WaveFormat(SampleRate, 16, 1));
-
-        _waveOut = new WaveOutEvent();
-        _waveOut.Init(raw);
-        _waveOut.PlaybackStopped += (_, _) =>
-        {
-            raw.Dispose();
-            ms.Dispose();
-        };
-        _waveOut.Play();
+        _cachedWavBytes = null;
+        _cachedIndex = -1;
     }
 
     private short[]? GenerateBell(int index)
