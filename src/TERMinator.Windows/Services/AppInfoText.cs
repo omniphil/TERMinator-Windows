@@ -9,6 +9,11 @@ public static class AppInfoText
     /// <summary>Every version's list, newest first. Version headers start with "v"; "" separates versions.</summary>
     public static readonly string[] Changelog =
     [
+        "v1.1.7",
+        "• TAP+ improvements",
+        "• Connection time out retries",
+        "• SSH lockup fix",
+        "",
         "v1.1.6",
         "• Rainwire screen engine support",
         "• Rainwire gadget engine support",

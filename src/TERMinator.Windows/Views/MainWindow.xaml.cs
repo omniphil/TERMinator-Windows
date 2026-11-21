@@ -95,7 +95,7 @@ public partial class MainWindow : Window, Controls.ICommandLineHost
     private const int DWMWA_CAPTION_COLOR = 35;
     private const uint SWP_NOZORDER = 0x0004;
 
-    public const string AppVersion = "1.1.6";
+    public const string AppVersion = "1.1.7";
 
     /// <summary>
     /// Gets the work area of the monitor the window is currently on, in WPF device-independent units.

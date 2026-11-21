@@ -10,7 +10,7 @@
 ;       path at runtime. Flattening it silently breaks TAP+ video playback.
 
 #define AppName        "TERMinator"
-#define AppVersion     "1.1.6"
+#define AppVersion     "1.1.7"
 #define AppPublisher   "JSONBourne Innovations"
 #define AppExeName     "TERMinator.exe"
 #define SourceDir      "..\src\TERMinator.Windows\bin\x64\Release\net8.0-windows"
